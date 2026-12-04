@@ -1,0 +1,6 @@
+[Unit]
+Description=Refresh Antigravity quota for the OpenChamber panel
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/.local/lib/antigravity-usage/refresh-usage.py

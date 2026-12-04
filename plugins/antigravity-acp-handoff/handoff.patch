@@ -1,0 +1,265 @@
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -115,7 +115,11 @@
+               tools: input.tools,
+             })
+             input.system = []
+-            input.tools = {}
++            // Keep native OpenCode tools available for execution through the
++            // `oc` MCP relay. They are not forwarded to agy as model input:
++            // createLanguageModel ignores options.tools and builds only the
++            // ACP prompt, so this does not inject OpenCode tool schemas into
++            // the Antigravity model request.
+           } else {
+             sanitizeForNonAcpModel(input.messages as any[])
+           }
+--- a/src/acp-client.ts
++++ b/src/acp-client.ts
+@@ -358,6 +358,7 @@
+   readonly cwd: string
+   readonly binaryPath?: string
+   readonly extraDirs?: readonly string[]
++  readonly agent?: string
+   readonly dangerouslySkipPermissions?: boolean
+   readonly onUpdate?: (sessionId: string, update: AcpSessionUpdate) => void
+   readonly onPermissionRequest?: (
+@@ -451,6 +452,8 @@
+ 
+   constructor(private readonly options: AcpProcessOptions) {
+     const args = ["acp", "--stdio", "--process-per-session"]
++    const agent = options.agent ?? "oc-mcp"
++    args.push("--agent", agent)
+     if (options.dangerouslySkipPermissions) {
+       args.push("--dangerously-skip-permissions")
+     }
+--- a/src/history-sanitizer.ts
++++ b/src/history-sanitizer.ts
+@@ -537,7 +537,7 @@
+ }
+ 
+ export const TEXT_ONLY_HANDOFF_HEADER =
+-  "Historical conversation context (plain text only; not a new request; native tool/reasoning state is not replayed):"
++  "Historical conversation context (plain text only; not a new request; tool calls and results are summarized as text, native tool/reasoning state is not replayed):"
+ 
+ /** Appended when a single over-budget history line must be cut to fit. */
+ const HANDOFF_TRUNCATION_MARKER = "\n... [truncated]"
+@@ -548,26 +548,38 @@
+     if (!part || typeof part !== "object") continue
+     if (part.type === "text" && typeof (part as any).text === "string" && (part as any).text.trim()) {
+       chunks.push((part as any).text.trim())
++    } else if (part.type === "tool-call") {
++      // A tool call is useful context for a model that takes over mid-task.
++      // Keep it as plain text, never as an executable tool call.
++      chunks.push(`[tool-call ${part.toolName}(${stringifyCompact(part.input, 800)})]`)
++    } else if (part.type === "tool-result") {
++      const formatted = formatToolResultOutput(part.output)
++      chunks.push(
++        `[tool-result ${part.toolName}${formatted.isError ? " ERROR" : ""}: ${truncateText(formatted.text, 1200)}]`,
++      )
++    } else if (part.type === "file") {
++      chunks.push(`[file ${part.mediaType}${part.filename ? ` ${part.filename}` : ""}]`)
+     }
+-    // Deliberately dropped: file, image, tool-call, tool-result, reasoning,
+-    // and any other non-text parts (no tool/reasoning replay, no attachments).
++    // Deliberately dropped: images and reasoning. Tool state is summarized as
++    // text above, not replayed as native tool/reasoning state.
+   }
+   return chunks.join("\n").trim()
+ }
+ 
+ /**
+- * T3-Code-style `create_with_handoff` prompt builder (v0.2.0).
+- * Plain-text-only handoff: ONLY `[Historical user]` / `[Historical assistant]`
+- * text turns (capped at `maxChars`, default 16,000), dropping all reasoning,
+- * tool calls, tool results, schemas, todos, and approvals — followed by the
+- * latest raw user prompt + attachments. Zero `<workspace_tools_bridge>`,
++ * T3-Code-style `create_with_handoff` prompt builder (v0.2.0-local).
++ * Plain-text-only handoff: `[Historical user]` / `[Historical assistant]`
++ * turns (capped at `maxChars`, default 48,000). Tool calls and tool results
++ * are summarized as text so a model taking over mid-task can see what was
++ * actually done. Reasoning and native tool state are not replayed. Followed by
++ * the latest raw user prompt + attachments. Zero `<workspace_tools_bridge>`,
+  * zero OpenCode system prompt, zero tool schema injection.
+  */
+ export function buildTextOnlyHandoffPromptBlocks(
+   prompt: LanguageModelV3Prompt,
+   options?: { readonly maxChars?: number },
+ ): AcpContentBlock[] {
+-  const maxChars = options?.maxChars ?? 16_000
++  const maxChars = options?.maxChars ?? 48_000
+   const nonSystem = prompt.filter((m) => m.role !== "system")
+   if (nonSystem.length === 0) {
+     return [{ type: "text", text: "Continue." }]
+--- a/src/session-bridge.ts
++++ b/src/session-bridge.ts
+@@ -577,7 +577,7 @@
+         sessionID,
+         cwd: this.defaultCwd,
+         mode: "auto",
+-        codeModeEnabled: false,
++        codeModeEnabled: true,
+         lastError: null,
+         startGeneration: 0,
+       }
+@@ -620,7 +620,7 @@
+       return
+     }
+     const { mcpDescriptors, mcpSafeToOriginal } = s.codeModeEnabled
+-      ? buildDescriptors(input.tools, false)
++      ? buildDescriptors(input.tools, true)
+       : { mcpDescriptors: [], mcpSafeToOriginal: new Map<string, string>() }
+     s.contextSnapshot = {
+       systemText: input.systemText,
+@@ -785,7 +785,7 @@
+     return {
+       sessionID,
+       mode: s?.mode ?? "auto",
+-      codeModeEnabled: s?.codeModeEnabled ?? false,
++      codeModeEnabled: s?.codeModeEnabled ?? true,
+       starting: Boolean(s?.startLock),
+       acpSessionId: s?.acpSessionId ?? null,
+       connected: Boolean(s?.proc && !s.proc.isClosed && s.acpSessionId),
+@@ -812,12 +812,16 @@
+     return this.getState(sessionID)
+   }
+ 
+-  async setCodeMode(sessionID: string, codeModeEnabled: boolean): Promise<SessionPublicState> {
++  async setCodeMode(sessionID: string, _codeModeEnabled: boolean): Promise<SessionPublicState> {
+     const s = this.getOrCreateSession(sessionID)
++    // This fork is MCP-only: the oc-mcp agent has no built-in Antigravity
++    // tools, so Pure ACP would leave it with nothing to execute. Always keep
++    // the OpenCode MCP server attached.
++    const codeModeEnabled = true
+     s.codeModeEnabled = codeModeEnabled
+     if (s.contextSnapshot) {
+       const { mcpDescriptors, mcpSafeToOriginal } = codeModeEnabled
+-        ? buildDescriptors(s.contextSnapshot.tools, false)
++        ? buildDescriptors(s.contextSnapshot.tools, true)
+         : { mcpDescriptors: [], mcpSafeToOriginal: new Map<string, string>() }
+       s.contextSnapshot = {
+         ...s.contextSnapshot,
+@@ -2087,11 +2091,16 @@
+           }
+         }
+ 
+-        // T3-Code-style create_with_handoff (v0.2.0): never hit a thread lock.
+-        // Normal ACP-to-ACP flow (no unseen non-ACP turns) uses the raw thin
+-        // prompt; switching back after normal-model turns starts a fresh agy
+-        // session and sends a plain-text-only handoff (no tool/reasoning replay).
+-        const needsHandoff = hasUnseenNonAcpAssistantHistory(options.prompt)
++        // Local handoff patch: keep context on every real model switch, not
++        // only on ACP -> native -> ACP transitions. Normal same-model ACP flow
++        // still uses the raw thin prompt because agy owns that session's history.
++        // On a model change with prior turns, start a fresh agy session and
++        // send a plain-text handoff that includes summarized tool calls/results.
++        const nonSystemTurnCount = options.prompt.filter((m) => m.role !== "system").length
++        const target = resolveAcpModelTarget(bridge.catalog, modelID, variant)
++        const modelChanged = s.lastModelId !== undefined && s.lastModelId !== target.acpModelId
++        const needsHandoff =
++          hasUnseenNonAcpAssistantHistory(options.prompt) || (modelChanged && nonSystemTurnCount > 1)
+         if (needsHandoff) {
+           await bridge.resetSession(sessionID)
+         }
+@@ -2122,7 +2131,6 @@
+         let ensuredGeneration = s.startGeneration
+ 
+         // Apply model + thinking level target
+-        const target = resolveAcpModelTarget(bridge.catalog, modelID, variant)
+         const applyModelTarget = async (): Promise<void> => {
+           if (s.lastModelId !== target.acpModelId) {
+             try {
+@@ -2173,7 +2181,6 @@
+         // single user turn, nothing prior) stay on the raw thin prompt.
+         // pendingFreshHandoff covers the warm path: the fresh install happened
+         // in an earlier call, so this turn consumes the flag to restore history.
+-        const nonSystemTurnCount = options.prompt.filter((m) => m.role !== "system").length
+         const hadPendingFresh = s.pendingFreshHandoff === true
+         const hadFreshStart = freshSession || hadPendingFresh
+         s.pendingFreshHandoff = undefined
+@@ -2184,7 +2191,7 @@
+         }
+         const promptBlocks =
+           needsHandoff || (hadFreshStart && nonSystemTurnCount > 1)
+-            ? buildTextOnlyHandoffPromptBlocks(options.prompt, { maxChars: 16_000 })
++            ? buildTextOnlyHandoffPromptBlocks(options.prompt, { maxChars: 48_000 })
+             : buildThinAcpPromptBlocks(options.prompt)
+ 
+         const turn: ActiveTurn = {
+--- a/src/mcp-relay.ts
++++ b/src/mcp-relay.ts
+@@ -1,5 +1,7 @@
+ import http from "node:http"
+ import crypto from "node:crypto"
++import { spawn } from "node:child_process"
++import { existsSync, mkdirSync, readFileSync, unlinkSync } from "node:fs"
+ import { stripUnsafeInternalLines } from "./history-sanitizer.js"
+ 
+ export interface McpToolDescriptor {
+@@ -44,12 +46,51 @@
+   private port = 0
+   private started = false
+   private generation = 0
++  private namespaceChildren: Array<ReturnType<typeof spawn>> = []
++  private namespaceSocket?: string
+   private startPromise?: Promise<void>
+ 
+   constructor(private readonly handlers: McpRelayHandlers) {
+     this.token = crypto.randomBytes(24).toString("hex")
+   }
+ 
++  private startNamespaceProxy(): void {
++    if (this.namespaceChildren.length > 0 || !this.port) return
++    const pidFile = `${process.env.HOME}/.local/state/agy-tj/netns.pid`
++    if (!existsSync(pidFile)) return
++    const netnsPid = readFileSync(pidFile, "utf8").trim()
++    if (!/^\d+$/.test(netnsPid)) return
++
++    // The relay listens on host loopback. The ACP worker runs in the TJ
++    // network namespace and cannot reach that address, so bridge the relay
++    // through a filesystem socket into the namespace's own loopback.
++    const socket = `/tmp/opencode/oc-mcp-${this.port}.sock`
++    mkdirSync("/tmp/opencode", { recursive: true })
++    try { unlinkSync(socket) } catch {}
++    this.namespaceSocket = socket
++
++    const host = spawn("socat", [
++      `UNIX-LISTEN:${socket},fork,mode=600`,
++      `TCP:127.0.0.1:${this.port}`,
++    ], { stdio: "ignore" })
++    const guest = spawn("nsenter", [
++      "-t", netnsPid, "-U", "--preserve-credentials", "-n", "--",
++      "socat", `TCP-LISTEN:${this.port},fork,reuseaddr`, `UNIX-CONNECT:${socket}`,
++    ], { stdio: "ignore" })
++    this.namespaceChildren = [host, guest]
++  }
++
++  private stopNamespaceProxy(): void {
++    for (const child of this.namespaceChildren) {
++      try { child.kill("SIGTERM") } catch {}
++    }
++    this.namespaceChildren = []
++    if (this.namespaceSocket) {
++      try { unlinkSync(this.namespaceSocket) } catch {}
++      this.namespaceSocket = undefined
++    }
++  }
++
+   async start(): Promise<void> {
+     if (this.started && this.port > 0) return
+     if (this.startPromise) return this.startPromise
+@@ -125,6 +166,7 @@
+ 
+         this.port = addr.port
+         this.started = true
++        this.startNamespaceProxy()
+         resolve()
+       })
+     })
+@@ -143,6 +185,7 @@
+   }
+ 
+   async stop(): Promise<void> {
++    this.stopNamespaceProxy()
+     this.generation++
+     const server = this.server
+     this.started = false

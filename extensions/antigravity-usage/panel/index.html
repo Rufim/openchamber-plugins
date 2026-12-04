@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Antigravity usage</title>
+    <style>
+      :root { color-scheme: light dark; }
+      * { box-sizing: border-box; }
+      html, body { margin: 0; height: 100%; }
+      body {
+        font-family: var(--oc-font-sans, system-ui, sans-serif);
+        font-size: 13px;
+        color: var(--oc-foreground, CanvasText);
+        background: transparent;
+      }
+      #root { padding: 12px 10px 18px; }
+      .header { display: flex; flex-direction: column; gap: 2px; margin-bottom: 12px; }
+      .eyebrow { font-size: 10px; letter-spacing: .08em; opacity: .55; }
+      h2 { font-size: 16px; margin: 0; font-weight: 650; }
+      h3 { font-size: 13px; margin: 0 0 2px; font-weight: 650; }
+      .muted { opacity: .62; }
+      .small { font-size: 11px; }
+      .group { padding: 10px 0; border-top: 1px solid color-mix(in srgb, currentColor 12%, transparent); }
+      .bucket { margin-top: 8px; }
+      .bucket-top { display: flex; justify-content: space-between; gap: 8px; }
+      .bucket-name { font-weight: 500; }
+      .bucket-value { font-variant-numeric: tabular-nums; opacity: .8; }
+      .bucket-value[data-tone="warning"] { color: var(--oc-warning, #d97706); opacity: 1; }
+      .bucket-value[data-tone="error"] { color: var(--oc-error, #dc2626); opacity: 1; }
+      .bar-track {
+        height: 5px; border-radius: 99px; overflow: hidden; margin: 5px 0 3px;
+        background: color-mix(in srgb, currentColor 12%, transparent);
+      }
+      .bar-fill { height: 100%; border-radius: inherit; background: var(--oc-primary, #4f8cff); }
+      .bar-fill[data-tone="warning"] { background: var(--oc-warning, #d97706); }
+      .bar-fill[data-tone="error"] { background: var(--oc-error, #dc2626); }
+      .error { color: var(--oc-error, #dc2626); padding: 8px 0; }
+      button.refresh {
+        margin: 0 0 8px; padding: 4px 9px; border-radius: 6px; cursor: pointer;
+        color: inherit; background: color-mix(in srgb, currentColor 8%, transparent);
+        border: 1px solid color-mix(in srgb, currentColor 16%, transparent);
+        font: inherit; font-size: 11px;
+      }
+      button.refresh:disabled { opacity: .5; cursor: default; }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script src="main.js"></script>
+  </body>
+</html>

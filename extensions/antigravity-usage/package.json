@@ -1,0 +1,79 @@
+{
+  "name": "@local/antigravity-usage",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "openchamber": {
+    "apiVersion": 1,
+    "engines": {
+      "openchamber": ">=2.6.0"
+    },
+    "id": "antigravity-usage",
+    "name": "AI usage",
+    "icon": "bar-chart-2",
+    "contributes": {
+      "statusSection": {
+        "entry": "panel/status.html",
+        "title": "Использование сторонних подписок",
+        "height": 180
+      },
+      "quota": {
+        "providers": [
+          "qwen-subscription"
+        ]
+      },
+      "service": {
+        "entry": "service/main.js",
+        "runtime": "host",
+        "provides": [
+          "quota"
+        ],
+        "permissions": {
+          "exec": [
+            "cloud-usage"
+          ]
+        }
+      },
+      "tools": [
+        {
+          "match": "acp_run_command",
+          "name": "Shell",
+          "icon": "terminal-box",
+          "title": "{input.CommandLine}",
+          "subtitle": "{input.toolSummary}",
+          "output": "code",
+          "language": "bash"
+        },
+        {
+          "match": "acp_read_file",
+          "name": "Read",
+          "icon": "file-text",
+          "title": "{input.Path}"
+        },
+        {
+          "match": "acp_write_file",
+          "name": "Write",
+          "icon": "file-add",
+          "title": "{input.Path}"
+        },
+        {
+          "match": "acp_edit_file",
+          "name": "Edit",
+          "icon": "edit",
+          "title": "{input.Path}"
+        },
+        {
+          "match": "acp_*",
+          "name": "Neon",
+          "icon": "robot-2",
+          "title": "{input.toolSummary}",
+          "subtitle": "Antigravity tool",
+          "output": "auto"
+        }
+      ]
+    }
+  },
+  "dependencies": {
+    "@openchamber/sdk": "^2.8.0"
+  }
+}

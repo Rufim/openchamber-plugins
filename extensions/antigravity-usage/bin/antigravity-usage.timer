@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh Antigravity quota every thirty minutes
+
+[Timer]
+OnBootSec=15s
+OnUnitActiveSec=1800s
+Unit=antigravity-usage.service
+
+[Install]
+WantedBy=timers.target

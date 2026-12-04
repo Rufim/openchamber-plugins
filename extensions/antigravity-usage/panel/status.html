@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Subscription usage</title>
+    <style>
+      * { box-sizing: border-box; }
+      html, body { margin: 0; background: transparent; }
+      body {
+        font-family: var(--oc-font-sans, system-ui, sans-serif);
+        font-size: 12px;
+        color: var(--oc-foreground, CanvasText);
+        padding: 2px 2px 8px;
+      }
+      .blind { border-top: 1px solid color-mix(in srgb, currentColor 10%, transparent); }
+      .blind:first-of-type { border-top: 0; }
+      summary {
+        display: flex;
+        align-items: flex-start;
+        gap: 6px;
+        padding: 7px 0;
+        cursor: pointer;
+        list-style: none;
+      }
+      summary::-webkit-details-marker { display: none; }
+      summary::before {
+        content: "\203A";
+        flex: none;
+        margin-top: 1px;
+        font-size: 14px;
+        line-height: 1;
+        opacity: .5;
+        transition: transform .15s ease;
+      }
+      details[open] summary::before { transform: rotate(90deg); }
+      .summary-body { flex: 1; min-width: 0; }
+      .summary-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+      .summary-top .name { flex: 1; min-width: 0; }
+      .summary-actions { display: flex; align-items: center; gap: 6px; flex: none; }
+      .summary-reset { margin-top: 2px; font-size: 11px; opacity: .55; }
+      .summary-note { margin-top: 2px; font-size: 11px; opacity: .7; }
+      .summary-note[data-tone="error"] { color: var(--oc-error, #dc2626); opacity: 1; }
+      .summary-note[data-tone="warning"] { color: var(--oc-warning, #d97706); opacity: 1; }
+      .exit-ip {
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        margin-top: 3px;
+        font-size: 11px;
+        opacity: .75;
+      }
+      .exit-ip[data-tone="error"] { color: var(--oc-error, #dc2626); font-weight: 500; opacity: 1; }
+      .exit-ip[data-tone="warning"] { color: var(--oc-warning, #d97706); opacity: 1; }
+      .exit-ip-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        flex: none;
+        background: var(--oc-success, #22c55e);
+      }
+      .exit-ip[data-tone="error"] .exit-ip-dot { background: var(--oc-error, #dc2626); }
+      .exit-ip[data-tone="warning"] .exit-ip-dot { background: var(--oc-warning, #d97706); }
+      .window { margin-left: 4px; font-size: 11px; font-weight: 400; opacity: .55; }
+      .name { font-weight: 500; }
+      .value { font-variant-numeric: tabular-nums; opacity: .75; }
+      .value[data-tone="warning"] { color: var(--oc-warning, #d97706); opacity: 1; }
+      .value[data-tone="error"] { color: var(--oc-error, #dc2626); opacity: 1; }
+      .refresh-btn {
+        appearance: none;
+        border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+        background: transparent;
+        color: inherit;
+        border-radius: 5px;
+        padding: 1px 6px;
+        font: inherit;
+        font-size: 10.5px;
+        line-height: 1.5;
+        cursor: pointer;
+        opacity: .75;
+        transition: opacity .12s ease, background .12s ease;
+      }
+      .refresh-btn:hover:not(:disabled) {
+        opacity: 1;
+        background: color-mix(in srgb, currentColor 8%, transparent);
+      }
+      .refresh-btn:disabled {
+        opacity: .4;
+        cursor: default;
+      }
+      .blind-body { padding: 0 0 8px 14px; }
+      .metric { margin: 0 0 8px; }
+      .metric:last-child { margin-bottom: 0; }
+      .group { font-size: 11px; opacity: .55; margin: 8px 0 4px; }
+      .group + .group { margin-top: 10px; }
+      .top { display: flex; justify-content: space-between; gap: 8px; }
+      .bar { height: 4px; border-radius: 99px; overflow: hidden; margin: 2px 0 4px; background: color-mix(in srgb, currentColor 12%, transparent); }
+      .fill { height: 100%; background: var(--oc-primary, #4f8cff); }
+      .fill[data-tone="warning"] { background: var(--oc-warning, #d97706); }
+      .fill[data-tone="error"] { background: var(--oc-error, #dc2626); }
+      .meta { font-size: 11px; opacity: .5; }
+      .error { color: var(--oc-error, #dc2626); }
+    </style>
+  </head>
+  <body>
+    <div id="root"><div class="meta">Loading usage…</div></div>
+    <script src="status.js"></script>
+  </body>
+</html>
