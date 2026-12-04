@@ -954,6 +954,40 @@ export function extractCodeModeCatalog(systemParts: ReadonlyArray<any>): string 
 }
 
 /**
+ * Extracts user-owned workspace instructions (`core/instructions`: global and
+ * project `AGENTS.md` / `CLAUDE.md` / `opencode.json` instructions) from
+ * OpenCode's `system` parts so Antigravity receives the exact same live
+ * instructions as native OpenCode models without outer-harness prompt noise.
+ */
+export function extractUserInstructions(systemParts: ReadonlyArray<any>): string {
+  if (!Array.isArray(systemParts)) return ""
+  const sections: string[] = []
+
+  for (const part of systemParts) {
+    const entries = part?.metadata?.experimental?.instructions
+    if (Array.isArray(entries)) {
+      for (const entry of entries) {
+        if (entry?.key !== "core/instructions") continue
+        const rawText = typeof entry?.text === "string" ? entry.text.trim() : ""
+        if (rawText) sections.push(rawText)
+      }
+      continue
+    }
+    const text =
+      typeof part === "string"
+        ? part.trim()
+        : typeof part?.text === "string"
+          ? part.text.trim()
+          : ""
+    if (text && /^Instructions from:/im.test(text)) {
+      sections.push(text)
+    }
+  }
+
+  return sections.join("\n\n").trim()
+}
+
+/**
  * Extracts only user-owned workspace context (`AGENTS.md`, skills, MCP guidance, and
  * non-internal Code Mode tool namespaces) from OpenCode's `system` parts.
  */

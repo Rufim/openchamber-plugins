@@ -1,6 +1,6 @@
 import { Plugin } from "@opencode/plugin/effect";
 import { Effect, Stream } from "effect";
-import { ACP_PROVIDER_ID, extractCodeModeCatalog, sanitizeForAcpModel, sanitizeForNonAcpModel } from "./history-sanitizer.js";
+import { ACP_PROVIDER_ID, extractCodeModeCatalog, extractUserInstructions, sanitizeForAcpModel, sanitizeForNonAcpModel } from "./history-sanitizer.js";
 import { AcpRpc } from "./rpc.js";
 import { SessionBridgeManager } from "./session-bridge.js";
 function buildModelEntries(models) {
@@ -80,8 +80,9 @@ export default Plugin.define({
                         const isAuxiliaryAgent = input.agent === "compaction" || input.agent === "title";
                         if (!isAuxiliaryAgent) {
                             const codeModeCatalog = extractCodeModeCatalog(input.system);
+                            const userInstructions = extractUserInstructions(input.system);
                             bridge.updateContextSnapshot(input.sessionID, {
-                                systemText: "",
+                                systemText: userInstructions,
                                 agent: input.agent,
                                 tools: input.tools,
                                 codeModeCatalog

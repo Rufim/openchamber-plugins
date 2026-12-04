@@ -8,6 +8,7 @@ import {
   buildAuxiliaryAcpPromptBlocks,
   buildTextOnlyHandoffPromptBlocks,
   buildThinAcpPromptBlocks,
+  extractUserInstructions,
   sanitizeForNonAcpModel,
   synthesizeTitleFromPrompt,
 } from "../src/history-sanitizer.js"
@@ -170,6 +171,28 @@ describe("synthesizeTitleFromPrompt", () => {
       },
     ]
     expect(synthesizeTitleFromPrompt(prompt)).toBe("Проверь почему падает сборка на Windows")
+  })
+
+  test("extracts only user workspace instructions (core/instructions) from system parts", () => {
+    const extracted = extractUserInstructions([
+      {
+        text: "outer harness",
+        metadata: {
+          experimental: {
+            instructions: [
+              { key: "core/base", text: "Base OpenCode harness prompt" },
+              { key: "core/instructions", text: "Instructions from: /home/user/.config/opencode/AGENTS.md\nRule A" },
+              { key: "core/codemode", text: "# Code Mode\ntools.openchamber" },
+            ],
+          },
+        },
+      },
+      { text: "Instructions from: /project/AGENTS.md\nProject rule B" },
+    ])
+    expect(extracted).toContain("Rule A")
+    expect(extracted).toContain("Project rule B")
+    expect(extracted).not.toContain("Base OpenCode harness prompt")
+    expect(extracted).not.toContain("Code Mode")
   })
 
   test("strips Reply with only the title wrapper and handoff blocks", () => {

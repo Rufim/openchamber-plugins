@@ -4,6 +4,7 @@ import type { AcpDiscoveredModel } from "./acp-client.js"
 import {
   ACP_PROVIDER_ID,
   extractCodeModeCatalog,
+  extractUserInstructions,
   sanitizeForAcpModel,
   sanitizeForNonAcpModel,
 } from "./history-sanitizer.js"
@@ -98,8 +99,9 @@ export default Plugin.define({
             const isAuxiliaryAgent = input.agent === "compaction" || input.agent === "title"
             if (!isAuxiliaryAgent) {
               const codeModeCatalog = extractCodeModeCatalog(input.system as any[])
+              const userInstructions = extractUserInstructions(input.system as any[])
               bridge.updateContextSnapshot(input.sessionID, {
-                systemText: "",
+                systemText: userInstructions,
                 agent: input.agent,
                 tools: input.tools,
                 codeModeCatalog,

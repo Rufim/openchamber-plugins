@@ -140,6 +140,7 @@ interface BridgeSession {
   lastModeApplied?: AcpMode
   lastError: string | null
   lastTitleSent?: string
+  lastInstructionsSent?: string
   contextSnapshot?: SessionContextSnapshot
   activeTurn?: ActiveTurn
   startLock?: Promise<void>
@@ -2804,10 +2805,27 @@ export class SessionBridgeManager {
           // now that the first real turn consumed the handoff flag.
           await bridge.runStorageSet(sessionID, acpSessionId)
         }
-        const promptBlocks =
+        const basePromptBlocks =
           needsHandoff || (hadFreshStart && nonSystemTurnCount > 1)
             ? buildTextOnlyHandoffPromptBlocks(options.prompt, { maxChars: 48_000 })
             : buildThinAcpPromptBlocks(options.prompt)
+
+        const userInstructions = s.contextSnapshot?.systemText?.trim() ?? ""
+        const shouldSendInstructions =
+          userInstructions.length > 0 &&
+          (hadFreshStart || s.lastInstructionsSent !== userInstructions)
+        const promptBlocks = shouldSendInstructions
+          ? [
+              {
+                type: "text" as const,
+                text: `<workspace_instructions>\n${userInstructions}\n</workspace_instructions>\n`,
+              },
+              ...basePromptBlocks,
+            ]
+          : basePromptBlocks
+        if (shouldSendInstructions) {
+          s.lastInstructionsSent = userInstructions
+        }
 
         const turn: ActiveTurn = {
           bufferedParts: [],

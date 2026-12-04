@@ -2300,9 +2300,21 @@ export class SessionBridgeManager {
                     if (hadPendingFresh && !freshSession) {
                         await bridge.runStorageSet(sessionID, acpSessionId);
                     }
-                    const promptBlocks = needsHandoff || hadFreshStart && nonSystemTurnCount > 1 ? buildTextOnlyHandoffPromptBlocks(options.prompt, {
+                    const basePromptBlocks = needsHandoff || hadFreshStart && nonSystemTurnCount > 1 ? buildTextOnlyHandoffPromptBlocks(options.prompt, {
                         maxChars: 48_000
                     }) : buildThinAcpPromptBlocks(options.prompt);
+                    const userInstructions = s.contextSnapshot?.systemText?.trim() ?? "";
+                    const shouldSendInstructions = userInstructions.length > 0 && (hadFreshStart || s.lastInstructionsSent !== userInstructions);
+                    const promptBlocks = shouldSendInstructions ? [
+                        {
+                            type: "text",
+                            text: `<workspace_instructions>\n${userInstructions}\n</workspace_instructions>\n`
+                        },
+                        ...basePromptBlocks
+                    ] : basePromptBlocks;
+                    if (shouldSendInstructions) {
+                        s.lastInstructionsSent = userInstructions;
+                    }
                     const turn = {
                         bufferedParts: [],
                         partSeq: 0,
