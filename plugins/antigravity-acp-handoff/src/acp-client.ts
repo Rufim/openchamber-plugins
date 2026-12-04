@@ -47,7 +47,12 @@ export function resolveAgyBinary(env: NodeJS.ProcessEnv = process.env): string {
           ...(env.LOCALAPPDATA
             ? [path.join(env.LOCALAPPDATA, "Programs", "Antigravity", "bin", "agy.exe")]
             : []),
-          ...(home ? [path.join(home, ".local", "bin", "agy.exe")] : []),
+          ...(home
+            ? [
+                path.join(home, ".local", "bin", "agy.exe"),
+                path.join(home, ".local", "bin", "agy.cmd"),
+              ]
+            : []),
         ]
       : [
           ...(home
@@ -464,6 +469,7 @@ export class AcpProcess {
     const binary = options.binaryPath ?? resolveAgyBinary()
     this.proc = spawn(binary, args, {
       cwd: options.cwd,
+      shell: process.platform === "win32",
       stdio: ["pipe", "pipe", "pipe"],
       env: buildAgySpawnEnv(),
     })
@@ -634,7 +640,7 @@ export class AcpProcess {
         clientCapabilities: {},
         clientInfo: { name: "acp-bridge", version: "0.2.0" },
       },
-      15_000,
+      240_000,
     )
   }
 
@@ -646,7 +652,7 @@ export class AcpProcess {
       cwd: params.cwd,
       mcpServers: params.mcpServers ? [...params.mcpServers] : [],
     }
-    return this.request("session/new", payload, 30_000)
+    return this.request("session/new", payload, 40_000)
   }
 
   resumeSession(params: {
@@ -659,19 +665,19 @@ export class AcpProcess {
       cwd: params.cwd,
       mcpServers: params.mcpServers ? [...params.mcpServers] : [],
     }
-    return this.request("session/resume", payload, 20_000)
+    return this.request("session/resume", payload, 30_000)
   }
 
   setModel(sessionId: string, modelId: string): Promise<any> {
-    return this.request("session/set_model", { sessionId, modelId }, 10_000)
+    return this.request("session/set_model", { sessionId, modelId }, 20_000)
   }
 
   setMode(sessionId: string, modeId: string): Promise<any> {
-    return this.request("session/set_mode", { sessionId, modeId }, 10_000)
+    return this.request("session/set_mode", { sessionId, modeId }, 20_000)
   }
 
   setConfigOption(sessionId: string, configId: string, value: string): Promise<any> {
-    return this.request("session/set_config_option", { sessionId, configId, value }, 10_000)
+    return this.request("session/set_config_option", { sessionId, configId, value }, 20_000)
   }
 
   /**
@@ -702,7 +708,7 @@ export class AcpProcess {
       payload._meta = { apiKey: params.apiKey }
     }
     try {
-      return await this.request("authenticate", payload, 10_000)
+      return await this.request("authenticate", payload, 20_000)
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       if (/Method not found|Unsupported client method|-32601/.test(msg)) return undefined
@@ -715,7 +721,7 @@ export class AcpProcess {
       await new Promise((resolve) => setTimeout(resolve, 1500))
       if (this.closed) throw err
       try {
-        return await this.request("authenticate", payload, 10_000)
+        return await this.request("authenticate", payload, 20_000)
       } catch (retryErr) {
         const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr)
         if (/already (authenticated|logged in|signed in)/i.test(retryMsg)) return undefined
@@ -737,17 +743,30 @@ export class AcpProcess {
     return Promise.resolve()
   }
 
+  private killTree(force = false): void {
+    try {
+      this.proc.stdin?.end()
+    } catch {}
+    if (process.platform === "win32" && this.proc.pid) {
+      try {
+        spawn("taskkill", ["/PID", String(this.proc.pid), "/T", "/F"], {
+          stdio: "ignore",
+          windowsHide: true,
+        }).unref?.()
+      } catch {}
+    }
+    try {
+      this.proc.kill(force ? "SIGKILL" : "SIGTERM")
+    } catch {}
+  }
+
   killImmediate(): void {
     if (this.closed) return
     this.closed = true
     this.failAllPending(new Error("AcpProcess halted immediately"))
-    try {
-      this.proc.kill("SIGTERM")
-    } catch {}
+    this.killTree(false)
     const timer = setTimeout(() => {
-      try {
-        this.proc.kill("SIGKILL")
-      } catch {}
+      this.killTree(true)
     }, 500)
     timer.unref?.()
     this.proc.once("exit", () => {
@@ -763,14 +782,10 @@ export class AcpProcess {
     if (this.closed) return
     this.closed = true
     this.failAllPending(new Error("AcpProcess disposed"))
-    try {
-      this.proc.kill("SIGTERM")
-    } catch {}
+    this.killTree(false)
     await new Promise<void>((resolve) => {
       const timer = setTimeout(() => {
-        try {
-          this.proc.kill("SIGKILL")
-        } catch {}
+        this.killTree(true)
         resolve()
       }, 1_500)
       this.proc.once("exit", () => {

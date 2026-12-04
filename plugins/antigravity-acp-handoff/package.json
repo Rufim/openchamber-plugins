@@ -35,6 +35,7 @@
   ],
   "scripts": {
     "build": "vite build",
+    "build:server": "tsc -p tsconfig.build.json",
     "test": "bun test",
     "typecheck": "tsc --noEmit"
   },
