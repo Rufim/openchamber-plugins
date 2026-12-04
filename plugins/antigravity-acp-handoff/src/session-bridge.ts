@@ -189,7 +189,7 @@ const MODEL_CATALOG_TTL_MS = 6 * 60 * 60 * 1000
  * not accumulate unbounded `agy acp` children; the LRU victim is torn down via
  * resetSession (never a session with an active turn or an in-flight start).
  */
-const MAX_IDLE_WARMED_SESSIONS = process.platform === "win32" ? 1 : 2
+const MAX_IDLE_WARMED_SESSIONS = 1
 
 /**
  * Default idle timeout after which an inactive `agy acp` child process (and any
@@ -197,8 +197,7 @@ const MAX_IDLE_WARMED_SESSIONS = process.platform === "win32" ? 1 : 2
  * The persisted `acpSessionId` is preserved so the next turn resumes cleanly.
  * Override with `ANTIGRAVITY_ACP_IDLE_TIMEOUT_MS` (0 disables).
  */
-const DEFAULT_IDLE_PROCESS_TIMEOUT_MS =
-  process.platform === "win32" ? 15 * 60 * 1000 : 60 * 60 * 1000
+const DEFAULT_IDLE_PROCESS_TIMEOUT_MS = 60 * 60 * 1000
 const DEFAULT_MIN_KEPT_IDLE_PROCESSES = 1
 
 function shouldEagerAuthenticate(env: NodeJS.ProcessEnv = process.env): boolean {
