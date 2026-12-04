@@ -25,6 +25,7 @@ import {
   ACP_PROVIDER_ID,
   API_ERROR_ABORT_PATTERN,
   STREAM_API_ERROR_ABORT_PATTERN,
+  STREAM_TRANSIENT_ERROR_PATTERN,
   buildAuxiliaryAcpPromptBlocks,
   buildTextOnlyHandoffPromptBlocks,
   buildThinAcpPromptBlocks,
@@ -119,6 +120,8 @@ interface ActiveTurn {
   flushTimer?: ReturnType<typeof setTimeout>
   promptSettled: boolean
   abortedOnApiError?: boolean
+  transientStreamError?: string
+  transientRetries?: number
   promptResult?: AcpPromptResult
   promptError?: Error
   /** Latest per-step context window usage from `usage_update` notifications. */
@@ -1994,6 +1997,11 @@ export class SessionBridgeManager {
         ? /(?:^|\n)\s*API error \(attempt \d+(?:\/\d+)?\)/i.test(text)
         : STREAM_API_ERROR_ABORT_PATTERN.test(text)
 
+      if (!turn.openTextId && STREAM_TRANSIENT_ERROR_PATTERN.test(text)) {
+        turn.transientStreamError = text.trim()
+        return
+      }
+
       if (isStreamErrorBanner) {
         turn.abortedOnApiError = true
         if (isGlobalBreakerError(text)) {
@@ -2814,35 +2822,68 @@ export class SessionBridgeManager {
         bridge.notifyChanged(sessionID)
 
         const stream = bridge.createBoundStream(s, turn, options.abortSignal, () => {
-          const pending = proc.prompt(acpSessionId, promptBlocks)
-          // Track the in-flight prompt so a follow-up turn waits for a
-          // cancelled prompt to settle server-side before sending a new one
-          // on the same live proc. Never rejects; clears itself on settle.
-          const tracked: Promise<void> = pending.then(
-            () => {
-              if (s.settlingPrompt === tracked) s.settlingPrompt = undefined
-            },
-            () => {
-              if (s.settlingPrompt === tracked) s.settlingPrompt = undefined
-            },
-          )
-          s.settlingPrompt = tracked
-          pending
-            .then((res) => {
-              if (turn.abortedOnApiError || bridge.disposed) return
-              turn.promptSettled = true
-              turn.promptResult = res
-              s.lastError = null
-              if (turn.flushTimer) {
-                clearTimeout(turn.flushTimer)
-                turn.flushTimer = undefined
-              }
-              // Wait if any OpenCode tool call is still mid-roundtrip (shouldn't happen before HTTP reply, unless aborted)
-              if (turn.dispatchedCallIds.size === 0 && turn.controller) {
-                bridge.finalizeTurnStop(s, turn)
-              }
-            })
-            .catch((err) => {
+          const runPrompt = (blocks: typeof promptBlocks) => {
+            const pending = proc.prompt(acpSessionId, blocks)
+            // Track the in-flight prompt so a follow-up turn waits for a
+            // cancelled prompt to settle server-side before sending a new one
+            // on the same live proc. Never rejects; clears itself on settle.
+            const tracked: Promise<void> = pending.then(
+              () => {
+                if (s.settlingPrompt === tracked) s.settlingPrompt = undefined
+              },
+              () => {
+                if (s.settlingPrompt === tracked) s.settlingPrompt = undefined
+              },
+            )
+            s.settlingPrompt = tracked
+            pending
+              .then((res) => {
+                if (turn.abortedOnApiError || bridge.disposed || options.abortSignal?.aborted) return
+                if (turn.transientStreamError) {
+                  const transientMsg = turn.transientStreamError
+                  turn.transientStreamError = undefined
+                  const retries = turn.transientRetries ?? 0
+                  if (retries < 3 && !proc.isClosed && s.activeTurn === turn) {
+                    turn.transientRetries = retries + 1
+                    const retryBlocks: typeof promptBlocks =
+                      turn.relayedUpdateIds.size > 0
+                        ? [{ type: "text", text: "Continue from the last tool result." }]
+                        : promptBlocks
+                    setTimeout(() => {
+                      if (
+                        bridge.disposed ||
+                        options.abortSignal?.aborted ||
+                        proc.isClosed ||
+                        s.activeTurn !== turn
+                      ) {
+                        return
+                      }
+                      runPrompt(retryBlocks)
+                    }, 1500 * (retries + 1))
+                    return
+                  }
+                  turn.promptSettled = true
+                  const error = new Error(transientMsg)
+                  turn.promptError = error
+                  s.lastError = error.message
+                  bridge.finishControllerWithError(turn, error)
+                  if (s.activeTurn === turn) s.activeTurn = undefined
+                  bridge.notifyChanged(sessionID)
+                  return
+                }
+                turn.promptSettled = true
+                turn.promptResult = res
+                s.lastError = null
+                if (turn.flushTimer) {
+                  clearTimeout(turn.flushTimer)
+                  turn.flushTimer = undefined
+                }
+                // Wait if any OpenCode tool call is still mid-roundtrip (shouldn't happen before HTTP reply, unless aborted)
+                if (turn.dispatchedCallIds.size === 0 && turn.controller) {
+                  bridge.finalizeTurnStop(s, turn)
+                }
+              })
+              .catch((err) => {
               if (turn.abortedOnApiError || bridge.disposed) return
               turn.promptSettled = true
               const error = err instanceof Error ? err : new Error(String(err))
@@ -2912,6 +2953,8 @@ export class SessionBridgeManager {
               if (s.activeTurn === turn) s.activeTurn = undefined
               bridge.notifyChanged(sessionID)
             })
+          }
+          runPrompt(promptBlocks)
         })
 
         return { stream }

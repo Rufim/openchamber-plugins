@@ -19,6 +19,14 @@ export const API_ERROR_ABORT_PATTERN =
 export const STREAM_API_ERROR_ABORT_PATTERN =
   /(?:^|\n)\s*(?:API error \(attempt \d+(?:\/\d+)?\)|Individual quota reached|(?:Error|Upstream error|Request failed|RPC error)\b[^\n]*(?:RESOURCE_EXHAUSTED|PERMISSION_DENIED|\(code 429\)|\(code 403\)))/i
 
+/**
+ * Matches transient upstream error banners that `agy acp` emits directly into
+ * `agent_message_chunk` (e.g. `⚠ NOT_FOUND (code 404): Requested entity was not found.`)
+ * before ending the turn without an RPC error.
+ */
+export const STREAM_TRANSIENT_ERROR_PATTERN =
+  /(?:^|\n)\s*⚠\s*(?:NOT_FOUND|INTERNAL|UNAVAILABLE|DEADLINE_EXCEEDED|ABORTED)\s*\(code (?:404|500|502|503|504)\)\s*:/i
+
 const ALLOWED_INSTRUCTION_KEYS = new Set([
   "core/instructions",
   "core/skill-guidance",
