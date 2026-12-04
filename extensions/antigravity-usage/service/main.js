@@ -5,6 +5,7 @@ import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 
@@ -449,10 +450,20 @@ async function qwenWebToken(force = false) {
   return qwenTokenInFlight;
 }
 
+function qwenTokenHash(value) {
+  return value ? createHash("sha256").update(value).digest("hex").slice(0, 16) : "";
+}
+
 async function qwenWebTokenOnce(force) {
   const now = Date.now();
   if (!force && qwenWebTokenCache.token && qwenWebTokenCache.expiresAt - now > 120_000) {
     return qwenWebTokenCache.token;
+  }
+  const session = readQwenSession();
+  // Reuse our saved access token across service restarts before rotating.
+  if (!force && typeof session?.access === "string" && session.access && Number(session.expiresAt) - now > 120_000) {
+    qwenWebTokenCache = { token: session.access, expiresAt: Number(session.expiresAt) };
+    return session.access;
   }
   // A fresh access token minted by the browser costs nothing and rotates
   // nothing: prefer it while it is still valid.
@@ -466,14 +477,36 @@ async function qwenWebTokenOnce(force) {
       }
     }
   }
-  // The browser profile is the source of truth: a fresh sign-in there mints a
-  // new session, and a refresh from here does not invalidate the browser's
-  // copy. The saved session is the fallback for when the profile is unreadable.
+  // Qwen rotates refresh_token on every refresh and revokes the entire token
+  // family if an already-rotated browser cookie is re-sent. Track the hash of
+  // the browser cookie we forked from: while it is unchanged, keep rotating
+  // `own` from session.json and never re-send the consumed browser cookie.
+  // If the browser cookie changes (fresh sign-in or browser rotation), adopt it.
   const cookie = qwenRefreshCookie() || "";
-  const session = readQwenSession();
+  const cookieHash = qwenTokenHash(cookie);
   const own = typeof session?.refresh === "string" && session.refresh ? session.refresh : "";
-  let refresh = cookie || own;
-  let source = cookie ? "browser-cookie" : own ? "own-session" : "";
+  const originHash = typeof session?.originCookie === "string" ? session.originCookie : "";
+  const revokedHash = typeof session?.revokedCookie === "string" ? session.revokedCookie : "";
+
+  if (!own && cookieHash && cookieHash === revokedHash) {
+    const error = new Error("refresh Qwen: Unauthorized: Token is revoked, please login again.");
+    error.qwenAuth = true;
+    throw error;
+  }
+
+  const browserChanged = Boolean(cookie && cookieHash !== originHash && cookieHash !== revokedHash);
+  let refresh = "";
+  let source = "";
+  if (browserChanged) {
+    refresh = cookie;
+    source = "browser-cookie";
+  } else if (own) {
+    refresh = own;
+    source = "own-session";
+  } else if (cookie) {
+    refresh = cookie;
+    source = "browser-cookie";
+  }
   if (!refresh) {
     const error = new Error("нет сессии Qwen — войдите в chat.qwen.ai в браузере");
     error.qwenAuth = true;
@@ -483,24 +516,40 @@ async function qwenWebTokenOnce(force) {
   try {
     result = await refreshQwenWebToken(refresh);
   } catch (error) {
-    const alternate = refresh === cookie ? own : cookie;
-    if (alternate && alternate !== refresh && error?.qwenAuth) {
+    // Only fall back to the other token if we haven't already consumed it.
+    const canTryCookie = source === "own-session" && cookie && cookie !== refresh && cookieHash !== originHash && cookieHash !== revokedHash;
+    const canTryOwn = source === "browser-cookie" && own && own !== refresh;
+    const alternate = canTryCookie ? cookie : canTryOwn ? own : "";
+    if (alternate && error?.qwenAuth) {
       result = await refreshQwenWebToken(alternate);
-      source = refresh === cookie ? "own-session" : "browser-cookie";
+      source = canTryCookie ? "browser-cookie" : "own-session";
     } else {
-      qwenLog({ event: "token-refresh-failed", message: String(error?.message || error).slice(0, 200) });
+      if (error?.qwenAuth) {
+        writeQwenSession({
+          refresh: "",
+          access: "",
+          expiresAt: 0,
+          originCookie: originHash,
+          revokedCookie: cookieHash || revokedHash,
+          updatedAt: now,
+        });
+      }
+      qwenLog({ event: "token-refresh-failed", source, message: String(error?.message || error).slice(0, 200) });
       throw error;
     }
   }
   qwenLog({
     event: "token-refreshed",
     source,
+    rotated: result.refresh !== refresh,
     expiresIn: Math.round((result.expiresAt - Date.now()) / 1000),
   });
   writeQwenSession({
     refresh: result.refresh,
     access: result.token,
     expiresAt: result.expiresAt,
+    originCookie: source === "browser-cookie" ? cookieHash : originHash || cookieHash,
+    revokedCookie: "",
     updatedAt: now,
   });
   qwenWebTokenCache = { token: result.token, expiresAt: result.expiresAt };
