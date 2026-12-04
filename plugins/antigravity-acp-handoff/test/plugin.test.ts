@@ -148,6 +148,30 @@ describe("synthesizeTitleFromPrompt", () => {
     expect(title).not.toContain("https://")
   })
 
+  test("strips OpenCode 2 first-message and conversation title wrappers", () => {
+    const prompt: LanguageModelV3Prompt = [
+      {
+        role: "user",
+        content: [
+          {
+            type: "text",
+            text: [
+              "Here is the first message of the conversation:",
+              "",
+              "<message>",
+              "Проверь почему падает сборка на Windows",
+              "</message>",
+              "",
+              "Current title: Old title",
+              "Reply with only a different title.",
+            ].join("\n"),
+          },
+        ],
+      },
+    ]
+    expect(synthesizeTitleFromPrompt(prompt)).toBe("Проверь почему падает сборка на Windows")
+  })
+
   test("strips Reply with only the title wrapper and handoff blocks", () => {
     const prompt: LanguageModelV3Prompt = [
       {

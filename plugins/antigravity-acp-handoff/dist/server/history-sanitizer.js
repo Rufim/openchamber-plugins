@@ -655,7 +655,7 @@ function findIssueKey(text) {
 }
 const TITLE_HANDOFF_RE = /^\s*\[Historical (?:user|assistant)\]|^\s*\[tool-call\b|Historical conversation context \(plain text only/i;
 const ATTACHED_CONTEXT_PREFIX_RE = /^The user attached this context to their first message:/i;
-const TITLE_WRAPPER_LINE_RE = /^\s*(?:Reply with (?:only )?the title\b.*|Generate a (?:concise |short )?title\b.*|The following is the text to summarize:?|<\/?conversation>|<\/?context>|You name coding sessions\b.*)$/i;
+const TITLE_WRAPPER_LINE_RE = /^\s*(?:Reply with (?:only )?(?:the|a different) title\b.*|Generate a (?:concise |short )?title\b.*|The following is the text to summarize:?|Here is (?:the first message of the conversation|the conversation so far):?|Current title:.*|<\/?(?:conversation|context|message)>|You name coding sessions\b.*)$/i;
 function cleanTitleCandidate(raw) {
     const lines = raw.split(/\r?\n/).map((line)=>line.trim()).filter((line)=>line.length > 0 && !TITLE_WRAPPER_LINE_RE.test(line));
     let text = lines.join(" ");
