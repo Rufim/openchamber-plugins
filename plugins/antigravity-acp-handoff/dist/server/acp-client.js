@@ -1,0 +1,742 @@
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
+export class AgyNotFoundError extends Error {
+    constructor(binary){
+        super(`Antigravity CLI ("${binary}") was not found. Install Antigravity CLI, sign in with "agy", and ensure "agy" is in PATH (or set AGY_BIN=/path/to/agy).`);
+        this.name = "AgyNotFoundError";
+    }
+}
+function isExecutableFile(filePath) {
+    try {
+        const stat = fs.statSync(filePath);
+        if (!stat.isFile()) return false;
+        fs.accessSync(filePath, process.platform === "win32" ? fs.constants.F_OK : fs.constants.X_OK);
+        return true;
+    } catch  {
+        return false;
+    }
+}
+export function resolveAgyBinary(env = process.env) {
+    const override = env.AGY_BIN?.trim();
+    if (override) return override;
+    const candidates = process.platform === "win32" ? [
+        "agy.exe",
+        "agy.cmd",
+        "agy"
+    ] : [
+        "agy"
+    ];
+    const pathDirs = (env.PATH ?? "").split(path.delimiter).filter(Boolean);
+    for (const dir of pathDirs){
+        for (const name of candidates){
+            const candidate = path.join(dir, name);
+            if (isExecutableFile(candidate)) return candidate;
+        }
+    }
+    const home = env.HOME || env.USERPROFILE || os.homedir();
+    const fallbackPaths = process.platform === "win32" ? [
+        ...env.LOCALAPPDATA ? [
+            path.join(env.LOCALAPPDATA, "Programs", "Antigravity", "bin", "agy.exe")
+        ] : [],
+        ...home ? [
+            path.join(home, ".local", "bin", "agy.exe"),
+            path.join(home, ".local", "bin", "agy.cmd")
+        ] : []
+    ] : [
+        ...home ? [
+            path.join(home, ".local", "bin", "agy"),
+            path.join(home, "bin", "agy")
+        ] : [],
+        "/opt/homebrew/bin/agy",
+        "/usr/local/bin/agy",
+        "/opt/Antigravity/bin/agy",
+        "/usr/bin/agy"
+    ];
+    for (const candidate of fallbackPaths){
+        if (isExecutableFile(candidate)) return candidate;
+    }
+    return "agy";
+}
+export const FALLBACK_MODELS = [
+    {
+        id: "gemini-4-neon",
+        name: "Gemini 4 Neon",
+        family: "gemini-4-neon",
+        defaultAcpModelId: "gemini-4-neon-high",
+        variants: [
+            {
+                id: "low",
+                acpModelId: "gemini-4-neon-low",
+                thoughtLevel: "low"
+            },
+            {
+                id: "medium",
+                acpModelId: "gemini-4-neon-medium",
+                thoughtLevel: "medium"
+            },
+            {
+                id: "high",
+                acpModelId: "gemini-4-neon-high",
+                thoughtLevel: "high"
+            },
+            {
+                id: "xhigh",
+                acpModelId: "gemini-4-neon-xhigh",
+                thoughtLevel: "xhigh"
+            }
+        ]
+    },
+    {
+        id: "gemini-4-argon",
+        name: "Gemini 4 Argon",
+        family: "gemini-4-argon",
+        defaultAcpModelId: "gemini-4-argon-medium",
+        variants: [
+            {
+                id: "low",
+                acpModelId: "gemini-4-argon-low",
+                thoughtLevel: "low"
+            },
+            {
+                id: "medium",
+                acpModelId: "gemini-4-argon-medium",
+                thoughtLevel: "medium"
+            },
+            {
+                id: "high",
+                acpModelId: "gemini-4-argon-high",
+                thoughtLevel: "high"
+            }
+        ]
+    },
+    {
+        id: "gemini-4-hydrogen",
+        name: "Gemini 4 Hydrogen",
+        family: "gemini-4-hydrogen",
+        defaultAcpModelId: "gemini-4-hydrogen-high",
+        variants: [
+            {
+                id: "low",
+                acpModelId: "gemini-4-hydrogen-low",
+                thoughtLevel: "low"
+            },
+            {
+                id: "medium",
+                acpModelId: "gemini-4-hydrogen-medium",
+                thoughtLevel: "medium"
+            },
+            {
+                id: "high",
+                acpModelId: "gemini-4-hydrogen-high",
+                thoughtLevel: "high"
+            },
+            {
+                id: "xhigh",
+                acpModelId: "gemini-4-hydrogen-xhigh",
+                thoughtLevel: "xhigh"
+            }
+        ]
+    },
+    {
+        id: "gemini-pro-orchestrator-neon",
+        name: "Orchestrator (Neon)",
+        family: "gemini-pro-orchestrator-neon",
+        defaultAcpModelId: "gemini-pro-orchestrator-neon",
+        variants: []
+    },
+    {
+        id: "gemini-pro-orchestrator-g1-pro",
+        name: "Orchestrator (Argon)",
+        family: "gemini-pro-orchestrator-g1-pro",
+        defaultAcpModelId: "gemini-pro-orchestrator-g1-pro",
+        variants: []
+    },
+    {
+        id: "gemini-3.8-flash",
+        name: "Gemini 3.8 Flash",
+        family: "gemini-3.8-flash",
+        defaultAcpModelId: "gemini-3.8-flash-medium",
+        variants: [
+            {
+                id: "low",
+                acpModelId: "gemini-3.8-flash-low",
+                thoughtLevel: "low"
+            },
+            {
+                id: "medium",
+                acpModelId: "gemini-3.8-flash-medium",
+                thoughtLevel: "medium"
+            },
+            {
+                id: "high",
+                acpModelId: "gemini-3.8-flash-high",
+                thoughtLevel: "high"
+            }
+        ]
+    },
+    {
+        id: "claude-opus-5-5",
+        name: "Claude Opus 5.5",
+        family: "claude-opus-5-5",
+        defaultAcpModelId: "claude-opus-5-5-medium",
+        variants: [
+            {
+                id: "low",
+                acpModelId: "claude-opus-5-5-low",
+                thoughtLevel: "low"
+            },
+            {
+                id: "medium",
+                acpModelId: "claude-opus-5-5-medium",
+                thoughtLevel: "medium"
+            },
+            {
+                id: "high",
+                acpModelId: "claude-opus-5-5-high",
+                thoughtLevel: "high"
+            }
+        ]
+    },
+    {
+        id: "claude-sonnet-5-5",
+        name: "Claude Sonnet 5.5",
+        family: "claude-sonnet-5-5",
+        defaultAcpModelId: "claude-sonnet-5-5-medium",
+        variants: [
+            {
+                id: "low",
+                acpModelId: "claude-sonnet-5-5-low",
+                thoughtLevel: "low"
+            },
+            {
+                id: "medium",
+                acpModelId: "claude-sonnet-5-5-medium",
+                thoughtLevel: "medium"
+            },
+            {
+                id: "high",
+                acpModelId: "claude-sonnet-5-5-high",
+                thoughtLevel: "high"
+            }
+        ]
+    },
+    {
+        id: "gpt-oss-120b-medium",
+        name: "GPT-OSS 120B (Medium)",
+        family: "gpt-oss-120b-medium",
+        defaultAcpModelId: "gpt-oss-120b-medium",
+        variants: []
+    }
+];
+function cleanDisplayName(raw, fallback) {
+    return (raw ?? fallback).replace(/\s*\(ACP\)\s*$/i, "").trim() || fallback;
+}
+export function buildModelCatalog(sessionResult) {
+    const availableModels = sessionResult?.models?.availableModels ?? [];
+    const configOptions = sessionResult?.configOptions ?? [];
+    const modelOpt = configOptions.find((c)=>c?.id === "model");
+    const thoughtOpt = configOptions.find((c)=>c?.id === "thought_level");
+    const thoughtOrder = Array.isArray(thoughtOpt?.options) ? thoughtOpt.options.map((o)=>String(o.value)) : [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+    ];
+    const baseList = Array.isArray(modelOpt?.options) ? modelOpt.options.map((o)=>({
+            value: String(o.value),
+            name: String(o.name ?? o.value)
+        })) : [];
+    if (baseList.length === 0 && availableModels.length === 0) {
+        return FALLBACK_MODELS;
+    }
+    if (baseList.length === 0) {
+        return availableModels.map((m)=>({
+                id: m.modelId,
+                name: cleanDisplayName(m.name, m.modelId),
+                family: m.modelId,
+                defaultAcpModelId: m.modelId,
+                variants: []
+            }));
+    }
+    const availIds = new Set(availableModels.map((m)=>m.modelId));
+    const baseIds = new Set(baseList.map((b)=>b.value));
+    const matchedAvailIds = new Set();
+    const catalog = baseList.map((base)=>{
+        const variants = [];
+        if (availIds.has(base.value)) {
+            matchedAvailIds.add(base.value);
+        }
+        for (const level of thoughtOrder){
+            const candidate = `${base.value}-${level}`;
+            if (availIds.has(candidate) && !baseIds.has(candidate)) {
+                variants.push({
+                    id: level,
+                    acpModelId: candidate,
+                    thoughtLevel: level
+                });
+                matchedAvailIds.add(candidate);
+            }
+        }
+        const prefix = `${base.value}-`;
+        for (const m of availableModels){
+            if (!m.modelId.startsWith(prefix) || matchedAvailIds.has(m.modelId) || baseIds.has(m.modelId)) {
+                continue;
+            }
+            const suffix = m.modelId.slice(prefix.length);
+            if (!suffix) continue;
+            variants.push({
+                id: suffix,
+                acpModelId: m.modelId,
+                thoughtLevel: suffix
+            });
+            matchedAvailIds.add(m.modelId);
+        }
+        const defaultAcpModelId = availIds.has(base.value) ? base.value : variants.find((v)=>v.id === "medium")?.acpModelId ?? variants.find((v)=>v.id === "high")?.acpModelId ?? variants[0]?.acpModelId ?? base.value;
+        return {
+            id: base.value,
+            name: cleanDisplayName(base.name, base.value),
+            family: base.value,
+            variants,
+            defaultAcpModelId
+        };
+    });
+    for (const m of availableModels){
+        if (matchedAvailIds.has(m.modelId) || baseIds.has(m.modelId)) continue;
+        catalog.push({
+            id: m.modelId,
+            name: cleanDisplayName(m.name, m.modelId),
+            family: m.modelId,
+            defaultAcpModelId: m.modelId,
+            variants: []
+        });
+    }
+    return catalog;
+}
+export function resolveAcpModelTarget(models, baseModelId, variant) {
+    const found = models.find((m)=>m.id === baseModelId);
+    if (!found) {
+        return {
+            baseModelId,
+            acpModelId: variant ? `${baseModelId}-${variant}` : baseModelId,
+            thoughtLevel: variant || undefined
+        };
+    }
+    if (variant) {
+        const matched = found.variants.find((v)=>v.id === variant);
+        if (matched) {
+            return {
+                baseModelId: found.id,
+                acpModelId: matched.acpModelId,
+                thoughtLevel: matched.thoughtLevel
+            };
+        }
+    }
+    return {
+        baseModelId: found.id,
+        acpModelId: found.defaultAcpModelId,
+        thoughtLevel: found.variants.find((v)=>v.acpModelId === found.defaultAcpModelId)?.thoughtLevel
+    };
+}
+const KNOWN_AUTH_METHODS = [
+    "oauth-personal",
+    "oauth-business",
+    "gemini-api-key",
+    "agent-platform"
+];
+export function resolveAcpAuthMethod(env = process.env) {
+    const override = env.ANTIGRAVITY_ACP_AUTH_METHOD?.trim();
+    if (override && KNOWN_AUTH_METHODS.includes(override)) {
+        return override;
+    }
+    if (env.GEMINI_API_KEY?.trim()) return "gemini-api-key";
+    return "oauth-personal";
+}
+const OAUTH_COLLIDING_ENV_KEYS = [
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_APPLICATION_CREDENTIALS"
+];
+export function buildAgySpawnEnv(source = process.env, platform = process.platform) {
+    const env = {
+        ...source
+    };
+    const method = resolveAcpAuthMethod(source);
+    if (method === "oauth-personal" || method === "oauth-business") {
+        if (platform === "win32") {
+            const doomed = new Set(OAUTH_COLLIDING_ENV_KEYS.map((k)=>k.toLowerCase()));
+            for (const key of Object.keys(env)){
+                if (doomed.has(key.toLowerCase())) delete env[key];
+            }
+        } else {
+            for (const key of OAUTH_COLLIDING_ENV_KEYS){
+                delete env[key];
+            }
+        }
+    }
+    return env;
+}
+export class AcpProcess {
+    options;
+    proc;
+    nextId = 1;
+    pending = new Map();
+    buffer = "";
+    decoder = new StringDecoder("utf8");
+    stderrLines = [];
+    closed = false;
+    constructor(options){
+        this.options = options;
+        const args = [
+            "acp",
+            "--stdio",
+            "--process-per-session"
+        ];
+        const agent = options.agent ?? "dev";
+        args.push("--agent", agent);
+        if (options.dangerouslySkipPermissions) {
+            args.push("--dangerously-skip-permissions");
+        }
+        for (const dir of options.extraDirs ?? []){
+            if (dir) args.push("--add-dir", dir);
+        }
+        const binary = options.binaryPath ?? resolveAgyBinary();
+        this.proc = spawn(binary, args, {
+            cwd: options.cwd,
+            shell: process.platform === "win32",
+            stdio: [
+                "pipe",
+                "pipe",
+                "pipe"
+            ],
+            env: buildAgySpawnEnv()
+        });
+        this.proc.stdout.on("data", (chunk)=>{
+            this.buffer += this.decoder.write(chunk);
+            let nl;
+            while((nl = this.buffer.indexOf("\n")) !== -1){
+                const line = this.buffer.slice(0, nl).trim();
+                this.buffer = this.buffer.slice(nl + 1);
+                if (line.length > 0) this.handleLine(line);
+            }
+        });
+        this.proc.stderr.on("data", (chunk)=>{
+            const text = chunk.toString("utf8");
+            for (const line of text.split(/\r?\n/)){
+                if (!line.trim()) continue;
+                this.stderrLines.push(line);
+                if (this.stderrLines.length > 40) this.stderrLines.shift();
+            }
+        });
+        this.proc.on("error", (err)=>{
+            this.closed = true;
+            if (err?.code === "ENOENT") {
+                this.failAllPending(new AgyNotFoundError(binary));
+                return;
+            }
+            this.failAllPending(err);
+        });
+        this.proc.on("exit", (code, signal)=>{
+            this.closed = true;
+            const tail = this.stderrLines.join("\n");
+            this.failAllPending(new Error(`agy acp exited unexpectedly (code=${code}, signal=${signal})${tail ? `\n${tail}` : ""}`));
+            this.options.onExit?.(code, signal, tail);
+        });
+    }
+    get isClosed() {
+        return this.closed;
+    }
+    failAllPending(err) {
+        for (const [id, entry] of this.pending){
+            if (entry.timer) clearTimeout(entry.timer);
+            this.pending.delete(id);
+            entry.reject(err);
+        }
+    }
+    handleLine(line) {
+        let msg;
+        try {
+            msg = JSON.parse(line);
+        } catch  {
+            return;
+        }
+        if (msg.id !== undefined && msg.method === undefined) {
+            const entry = this.pending.get(Number(msg.id));
+            if (!entry) return;
+            if (entry.timer) clearTimeout(entry.timer);
+            this.pending.delete(Number(msg.id));
+            if (msg.error) {
+                const err = new Error(typeof msg.error.message === "string" ? `${msg.error.message}${msg.error.code !== undefined ? ` (ACP code ${msg.error.code})` : ""}` : JSON.stringify(msg.error));
+                err.acpCode = msg.error.code;
+                err.acpData = msg.error.data;
+                entry.reject(err);
+            } else {
+                entry.resolve(msg.result);
+            }
+            return;
+        }
+        if (msg.id !== undefined && typeof msg.method === "string") {
+            void this.handleServerRequest(msg.id, msg.method, msg.params);
+            return;
+        }
+        if (msg.method === "session/update" && msg.params?.update) {
+            const sid = String(msg.params.sessionId ?? "");
+            this.options.onUpdate?.(sid, msg.params.update);
+        }
+    }
+    async handleServerRequest(id, method, params) {
+        if (method === "session/request_permission") {
+            try {
+                const outcome = this.options.onPermissionRequest ? await this.options.onPermissionRequest(params) : await this.fallbackAutoSelect(params);
+                this.write({
+                    jsonrpc: "2.0",
+                    id,
+                    result: {
+                        outcome
+                    }
+                });
+            } catch (err) {
+                this.write({
+                    jsonrpc: "2.0",
+                    id,
+                    result: {
+                        outcome: {
+                            outcome: "cancelled"
+                        }
+                    }
+                });
+            }
+            return;
+        }
+        this.write({
+            jsonrpc: "2.0",
+            id,
+            error: {
+                code: -32601,
+                message: `Unsupported client method: ${method}`
+            }
+        });
+    }
+    async fallbackAutoSelect(params) {
+        const opts = params?.options ?? [];
+        const allow = opts.find((o)=>o.kind?.includes("allow") || o.optionId.includes("allow") || o.optionId.includes("approve"));
+        if (allow) return {
+            outcome: "selected",
+            optionId: allow.optionId
+        };
+        if (opts[0]) return {
+            outcome: "selected",
+            optionId: opts[0].optionId
+        };
+        return {
+            outcome: "cancelled"
+        };
+    }
+    write(payload) {
+        if (this.closed || !this.proc.stdin.writable) return;
+        this.proc.stdin.write(`${JSON.stringify(payload)}\n`);
+    }
+    request(method, params, timeoutMs) {
+        if (this.closed) {
+            return Promise.reject(new Error(`Cannot call ${method}: agy acp process is closed`));
+        }
+        const id = this.nextId++;
+        return new Promise((resolve, reject)=>{
+            const timer = timeoutMs && timeoutMs > 0 ? setTimeout(()=>{
+                this.pending.delete(id);
+                reject(new Error(`ACP request ${method} timed out after ${timeoutMs}ms`));
+            }, timeoutMs) : undefined;
+            this.pending.set(id, {
+                resolve,
+                reject,
+                timer
+            });
+            this.write({
+                jsonrpc: "2.0",
+                id,
+                method,
+                params
+            });
+        });
+    }
+    notify(method, params) {
+        this.write({
+            jsonrpc: "2.0",
+            method,
+            params
+        });
+    }
+    initialize() {
+        return this.request("initialize", {
+            protocolVersion: 1,
+            clientCapabilities: {},
+            clientInfo: {
+                name: "acp-bridge",
+                version: "0.2.0"
+            }
+        }, 240_000);
+    }
+    newSession(params) {
+        const payload = {
+            cwd: params.cwd,
+            mcpServers: params.mcpServers ? [
+                ...params.mcpServers
+            ] : []
+        };
+        return this.request("session/new", payload, 40_000);
+    }
+    resumeSession(params) {
+        const payload = {
+            sessionId: params.sessionId,
+            cwd: params.cwd,
+            mcpServers: params.mcpServers ? [
+                ...params.mcpServers
+            ] : []
+        };
+        return this.request("session/resume", payload, 30_000);
+    }
+    setModel(sessionId, modelId) {
+        return this.request("session/set_model", {
+            sessionId,
+            modelId
+        }, 20_000);
+    }
+    setMode(sessionId, modeId) {
+        return this.request("session/set_mode", {
+            sessionId,
+            modeId
+        }, 20_000);
+    }
+    setConfigOption(sessionId, configId, value) {
+        return this.request("session/set_config_option", {
+            sessionId,
+            configId,
+            value
+        }, 20_000);
+    }
+    async authenticate(params) {
+        const rawMethod = params?.methodId;
+        const methodId = rawMethod && KNOWN_AUTH_METHODS.includes(rawMethod) ? rawMethod : resolveAcpAuthMethod();
+        if (methodId === "gemini-api-key" && !process.env.GEMINI_API_KEY?.trim() && !params?.apiKey?.trim()) {
+            throw new Error('ACP auth method "gemini-api-key" requires GEMINI_API_KEY to be set (or pass apiKey). Set GEMINI_API_KEY or choose another method via ANTIGRAVITY_ACP_AUTH_METHOD (oauth-personal | oauth-business | gemini-api-key | agent-platform).');
+        }
+        const payload = {
+            methodId
+        };
+        if (params?.apiKey) {
+            payload._meta = {
+                apiKey: params.apiKey
+            };
+        }
+        try {
+            return await this.request("authenticate", payload, 20_000);
+        } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (/Method not found|Unsupported client method|-32601/.test(msg)) return undefined;
+            if (/already (authenticated|logged in|signed in)/i.test(msg)) return undefined;
+            await new Promise((resolve)=>setTimeout(resolve, 1500));
+            if (this.closed) throw err;
+            try {
+                return await this.request("authenticate", payload, 20_000);
+            } catch (retryErr) {
+                const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr);
+                if (/already (authenticated|logged in|signed in)/i.test(retryMsg)) return undefined;
+                throw retryErr;
+            }
+        }
+    }
+    prompt(sessionId, prompt) {
+        return this.request("session/prompt", {
+            sessionId,
+            prompt
+        }, 0);
+    }
+    notifyCancel(sessionId) {
+        this.notify("session/cancel", {
+            sessionId
+        });
+    }
+    cancel(sessionId) {
+        this.notify("session/cancel", {
+            sessionId
+        });
+        return Promise.resolve();
+    }
+    killTree(force = false) {
+        try {
+            this.proc.stdin?.end();
+        } catch  {}
+        if (process.platform === "win32" && this.proc.pid) {
+            try {
+                spawn("taskkill", [
+                    "/PID",
+                    String(this.proc.pid),
+                    "/T",
+                    "/F"
+                ], {
+                    stdio: "ignore",
+                    windowsHide: true
+                }).unref?.();
+            } catch  {}
+        }
+        try {
+            this.proc.kill(force ? "SIGKILL" : "SIGTERM");
+        } catch  {}
+    }
+    killImmediate() {
+        if (this.closed) return;
+        this.closed = true;
+        this.failAllPending(new Error("AcpProcess halted immediately"));
+        this.killTree(false);
+        const timer = setTimeout(()=>{
+            this.killTree(true);
+        }, 500);
+        timer.unref?.();
+        this.proc.once("exit", ()=>{
+            clearTimeout(timer);
+        });
+    }
+    closeSession(sessionId) {
+        return this.request("session/close", {
+            sessionId
+        }, 5_000).catch(()=>undefined);
+    }
+    async dispose() {
+        if (this.closed) return;
+        this.closed = true;
+        this.failAllPending(new Error("AcpProcess disposed"));
+        this.killTree(false);
+        await new Promise((resolve)=>{
+            const timer = setTimeout(()=>{
+                this.killTree(true);
+                resolve();
+            }, 1_500);
+            this.proc.once("exit", ()=>{
+                clearTimeout(timer);
+                resolve();
+            });
+        });
+    }
+}
+export async function discoverAcpModels(cwd, options) {
+    const proc = new AcpProcess({
+        cwd,
+        binaryPath: options?.binaryPath
+    });
+    try {
+        await proc.initialize();
+        const sess = await proc.newSession({
+            cwd,
+            mcpServers: []
+        });
+        const catalog = buildModelCatalog(sess);
+        if (sess?.sessionId) {
+            await proc.closeSession(String(sess.sessionId));
+        }
+        return catalog;
+    } finally{
+        await proc.dispose();
+    }
+}

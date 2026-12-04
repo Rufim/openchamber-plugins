@@ -23,8 +23,14 @@
   ],
   "type": "module",
   "exports": {
-    ".": "./src/index.ts",
-    "./rpc": "./src/rpc.ts",
+    ".": {
+      "bun": "./src/index.ts",
+      "default": "./dist/server/index.js"
+    },
+    "./rpc": {
+      "bun": "./src/rpc.ts",
+      "default": "./dist/server/rpc.js"
+    },
     "./gui-experimental": "./dist/gui-experimental.cjs"
   },
   "files": [
