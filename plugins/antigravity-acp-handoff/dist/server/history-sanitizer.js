@@ -169,6 +169,45 @@ export function extractToolResultsFromPrompt(prompt, expectedCallIds) {
     }
     return results;
 }
+export function extractTrailingUserMessages(prompt) {
+    let assistantIndex = -1;
+    for(let i = prompt.length - 1; i >= 0; i--){
+        if (prompt[i].role === "assistant") {
+            assistantIndex = i;
+            break;
+        }
+    }
+    if (assistantIndex < 0) {
+        return {
+            assistantIndex: -1,
+            messages: []
+        };
+    }
+    const messages = [];
+    for(let i = assistantIndex + 1; i < prompt.length; i++){
+        const msg = prompt[i];
+        if (msg.role !== "user") continue;
+        const blocks = [];
+        appendUserMessageBlocks(msg, blocks);
+        const parts = [];
+        for (const b of blocks){
+            if (b.type === "text") {
+                const stripped = b.text.replace(/<system-update>\s*<\/system-update>/g, "").trim();
+                if (stripped) parts.push(stripped);
+            } else if (b.type === "image") {
+                parts.push(`[attached image: ${b.mimeType}]`);
+            } else if (b.type === "resource_link") {
+                parts.push(`[attached file: ${b.name}]`);
+            }
+        }
+        const text = parts.join("\n").trim();
+        if (text) messages.push(text);
+    }
+    return {
+        assistantIndex,
+        messages
+    };
+}
 function formatToolResultOutput(output) {
     switch(output.type){
         case "text":

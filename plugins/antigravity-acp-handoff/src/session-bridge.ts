@@ -30,6 +30,7 @@ import {
   buildTextOnlyHandoffPromptBlocks,
   buildThinAcpPromptBlocks,
   extractToolResultsFromPrompt,
+  extractTrailingUserMessages,
   hasUnseenNonAcpAssistantHistory,
   isSyntheticRestartAfterError,
   synthesizeTitleFromPrompt,
@@ -127,6 +128,8 @@ interface ActiveTurn {
   /** Latest per-step context window usage from `usage_update` notifications. */
   lastContextUsed?: number
   lastContextSize?: number
+  /** Deduplication watermark for mid-turn user messages forwarded beside tool results. */
+  forwardedSteering?: { assistantIndex: number; count: number }
 }
 
 interface BridgeSession {
@@ -2534,7 +2537,14 @@ export class SessionBridgeManager {
                 controller.enqueue(existingTurn.bufferedParts.shift()!)
               }
 
-              // Feed OpenCode's tool results back into the waiting HTTP MCP calls
+              // Feed OpenCode's tool results back into the waiting HTTP MCP calls.
+              // Also extract any user steering messages (or mid-turn updates)
+              // that OpenCode appended after the tool result so Antigravity
+              // sees them immediately instead of dropping them.
+              const resolvedCalls: Array<{
+                pending: PendingMcpCall
+                res: { text: string; isError: boolean }
+              }> = []
               for (const callId of [...existingTurn.dispatchedCallIds]) {
                 existingTurn.dispatchedCallIds.delete(callId)
                 const pending = existingTurn.pendingMcpCalls.get(callId)
@@ -2546,11 +2556,41 @@ export class SessionBridgeManager {
                     text: "Tool returned no output",
                     isError: false,
                   }
-                  pending.resolve({
-                    content: [{ type: "text", text: res.text }],
-                    isError: res.isError,
-                  })
+                  resolvedCalls.push({ pending, res })
                 }
+              }
+
+              let steeringPrefix = ""
+              if (resolvedCalls.length > 0) {
+                const trailing = extractTrailingUserMessages(options.prompt)
+                const alreadySent =
+                  existingTurn.forwardedSteering?.assistantIndex === trailing.assistantIndex
+                    ? existingTurn.forwardedSteering.count
+                    : 0
+                const fresh = trailing.messages.slice(alreadySent)
+                if (fresh.length > 0) {
+                  existingTurn.forwardedSteering = {
+                    assistantIndex: trailing.assistantIndex,
+                    count: trailing.messages.length,
+                  }
+                  steeringPrefix =
+                    `<user_steering_message>\n` +
+                    `The user sent the following message while this tool was running. Read it carefully and act on it immediately:\n\n` +
+                    `${fresh.join("\n\n")}\n` +
+                    `</user_steering_message>\n\n`
+                }
+              }
+
+              for (let idx = 0; idx < resolvedCalls.length; idx++) {
+                const { pending, res } = resolvedCalls[idx]
+                const text =
+                  idx === resolvedCalls.length - 1 && steeringPrefix
+                    ? `${steeringPrefix}${res.text}`
+                    : res.text
+                pending.resolve({
+                  content: [{ type: "text", text }],
+                  isError: res.isError,
+                })
               }
 
               if (existingTurn.promptSettled) {

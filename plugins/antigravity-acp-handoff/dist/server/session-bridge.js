@@ -1,6 +1,6 @@
 import { Effect } from "effect";
 import { AcpProcess, AgyNotFoundError, FALLBACK_MODELS, buildModelCatalog, discoverAcpModels, resolveAcpModelTarget } from "./acp-client.js";
-import { ACP_PROVIDER_ID, API_ERROR_ABORT_PATTERN, STREAM_API_ERROR_ABORT_PATTERN, STREAM_TRANSIENT_ERROR_PATTERN, buildAuxiliaryAcpPromptBlocks, buildTextOnlyHandoffPromptBlocks, buildThinAcpPromptBlocks, extractToolResultsFromPrompt, hasUnseenNonAcpAssistantHistory, isSyntheticRestartAfterError, synthesizeTitleFromPrompt } from "./history-sanitizer.js";
+import { ACP_PROVIDER_ID, API_ERROR_ABORT_PATTERN, STREAM_API_ERROR_ABORT_PATTERN, STREAM_TRANSIENT_ERROR_PATTERN, buildAuxiliaryAcpPromptBlocks, buildTextOnlyHandoffPromptBlocks, buildThinAcpPromptBlocks, extractToolResultsFromPrompt, extractTrailingUserMessages, hasUnseenNonAcpAssistantHistory, isSyntheticRestartAfterError, synthesizeTitleFromPrompt } from "./history-sanitizer.js";
 import { McpRelayServer } from "./mcp-relay.js";
 class PluginDisposedError extends Error {
     constructor(){
@@ -2124,6 +2124,7 @@ export class SessionBridgeManager {
                             while(existingTurn.bufferedParts.length > 0){
                                 controller.enqueue(existingTurn.bufferedParts.shift());
                             }
+                            const resolvedCalls = [];
                             for (const callId of [
                                 ...existingTurn.dispatchedCallIds
                             ]){
@@ -2137,16 +2138,37 @@ export class SessionBridgeManager {
                                         text: "Tool returned no output",
                                         isError: false
                                     };
-                                    pending.resolve({
-                                        content: [
-                                            {
-                                                type: "text",
-                                                text: res.text
-                                            }
-                                        ],
-                                        isError: res.isError
+                                    resolvedCalls.push({
+                                        pending,
+                                        res
                                     });
                                 }
+                            }
+                            let steeringPrefix = "";
+                            if (resolvedCalls.length > 0) {
+                                const trailing = extractTrailingUserMessages(options.prompt);
+                                const alreadySent = existingTurn.forwardedSteering?.assistantIndex === trailing.assistantIndex ? existingTurn.forwardedSteering.count : 0;
+                                const fresh = trailing.messages.slice(alreadySent);
+                                if (fresh.length > 0) {
+                                    existingTurn.forwardedSteering = {
+                                        assistantIndex: trailing.assistantIndex,
+                                        count: trailing.messages.length
+                                    };
+                                    steeringPrefix = `<user_steering_message>\n` + `The user sent the following message while this tool was running. Read it carefully and act on it immediately:\n\n` + `${fresh.join("\n\n")}\n` + `</user_steering_message>\n\n`;
+                                }
+                            }
+                            for(let idx = 0; idx < resolvedCalls.length; idx++){
+                                const { pending, res } = resolvedCalls[idx];
+                                const text = idx === resolvedCalls.length - 1 && steeringPrefix ? `${steeringPrefix}${res.text}` : res.text;
+                                pending.resolve({
+                                    content: [
+                                        {
+                                            type: "text",
+                                            text
+                                        }
+                                    ],
+                                    isError: res.isError
+                                });
                             }
                             if (existingTurn.promptSettled) {
                                 if (existingTurn.promptError) {

@@ -8,6 +8,7 @@ import {
   buildAuxiliaryAcpPromptBlocks,
   buildTextOnlyHandoffPromptBlocks,
   buildThinAcpPromptBlocks,
+  extractTrailingUserMessages,
   extractUserInstructions,
   sanitizeForNonAcpModel,
   synthesizeTitleFromPrompt,
@@ -611,6 +612,133 @@ describe("SessionBridgeManager lazy authenticate", () => {
 
     expect(records.length).toBe(1)
     expect(records[0].authenticateCalls).toBe(1)
+    await bridge.disposeAll()
+  })
+})
+
+describe("mid-turn user steering messages beside tool results", () => {
+  test("extractTrailingUserMessages extracts injected user messages after last assistant and ignores empty system-update", () => {
+    const prompt: LanguageModelV3Prompt = [
+      { role: "user", content: [{ type: "text", text: "initial task" }] },
+      {
+        role: "assistant",
+        content: [{ type: "tool-call", toolCallId: "c1", toolName: "shell", input: { command: "sleep 10" } }],
+      },
+      {
+        role: "tool",
+        content: [{ type: "tool-result", toolCallId: "c1", toolName: "shell", output: { type: "text", value: "done" } }],
+      },
+      { role: "user", content: [{ type: "text", text: "<system-update>\n\n</system-update>" }] },
+      { role: "user", content: [{ type: "text", text: "Stop and check file B instead" }] },
+    ]
+    const extracted = extractTrailingUserMessages(prompt)
+    expect(extracted.assistantIndex).toBe(1)
+    expect(extracted.messages).toEqual(["Stop and check file B instead"])
+  })
+
+  test("forwards injected user steering message into waiting MCP tool result and deduplicates across batches", async () => {
+    const bridge = new SessionBridgeManager(makeFakeCtx(), "/tmp", undefined, {
+      idleProcessTimeoutMs: 0,
+    })
+    const model = bridge.createLanguageModel("gemini-4-neon")
+    const sessionID = "ses_steering_test"
+    const s = (bridge as any).getOrCreateSession(sessionID)
+
+    const resolvedPayloads: Array<{ callId: string; text: string }> = []
+    const turn: any = {
+      bufferedParts: [],
+      partSeq: 0,
+      activeNativeTools: new Set<string>(),
+      relayedUpdateIds: new Set<string>(),
+      pendingMcpCalls: new Map<string, any>(),
+      dispatchedCallIds: new Set<string>(["c1"]),
+      promptSettled: false,
+    }
+    turn.pendingMcpCalls.set("c1", {
+      toolCallId: "c1",
+      mcpName: "shell",
+      openCodeToolName: "shell",
+      args: {},
+      emittedToOpenCode: true,
+      resolved: false,
+      resolve: (res: any) => {
+        resolvedPayloads.push({ callId: "c1", text: res.content[0].text })
+        // Keep turn open for second batch under the same assistantIndex
+        turn.dispatchedCallIds.add("c2")
+        turn.pendingMcpCalls.set("c2", {
+          toolCallId: "c2",
+          mcpName: "read",
+          openCodeToolName: "read",
+          args: {},
+          emittedToOpenCode: true,
+          resolved: false,
+          resolve: (res2: any) => {
+            resolvedPayloads.push({ callId: "c2", text: res2.content[0].text })
+            turn.promptSettled = true
+          },
+        })
+      },
+    })
+    s.activeTurn = turn
+
+    const basePrompt: LanguageModelV3Prompt = [
+      { role: "user", content: [{ type: "text", text: "run command" }] },
+      {
+        role: "assistant",
+        content: [
+          { type: "tool-call", toolCallId: "c1", toolName: "shell", input: {} },
+          { type: "tool-call", toolCallId: "c2", toolName: "read", input: {} },
+        ],
+      },
+      {
+        role: "tool",
+        content: [{ type: "tool-result", toolCallId: "c1", toolName: "shell", output: { type: "text", value: "cmd output" } }],
+      },
+      { role: "user", content: [{ type: "text", text: "Actually change plan to X" }] },
+    ]
+
+    // Batch 1: resolves c1 and prepends steering message before tool output
+    const res1 = await model.doStream({
+      headers: { "x-opencode-session-id": sessionID, "x-opencode-request-kind": "primary" },
+      prompt: basePrompt,
+    } as any)
+    expect(res1.stream).toBeDefined()
+
+    expect(resolvedPayloads.length).toBe(1)
+    expect(resolvedPayloads[0].callId).toBe("c1")
+    expect(resolvedPayloads[0].text).toContain("<user_steering_message>")
+    expect(resolvedPayloads[0].text).toContain("Actually change plan to X")
+    expect(resolvedPayloads[0].text.indexOf("<user_steering_message>")).toBeLessThan(
+      resolvedPayloads[0].text.indexOf("cmd output"),
+    )
+
+    // Simulate stream 1 closing at tool-calls boundary before OpenCode opens stream 2
+    turn.controller = undefined
+    turn.controllerCleanup = undefined
+
+    // Batch 2 under same assistantIndex with same steering message + a second new steering message:
+    // must NOT duplicate the first, MUST deliver only the second
+    const prompt2: LanguageModelV3Prompt = [
+      ...basePrompt,
+      {
+        role: "tool",
+        content: [{ type: "tool-result", toolCallId: "c2", toolName: "read", output: { type: "text", value: "file content" } }],
+      },
+      { role: "user", content: [{ type: "text", text: "Also skip tests" }] },
+    ]
+    const res2 = await model.doStream({
+      headers: { "x-opencode-session-id": sessionID, "x-opencode-request-kind": "primary" },
+      prompt: prompt2,
+    } as any)
+    const reader2 = res2.stream.getReader()
+    while (!(await reader2.read()).done) {}
+
+    expect(resolvedPayloads.length).toBe(2)
+    expect(resolvedPayloads[1].callId).toBe("c2")
+    expect(resolvedPayloads[1].text).not.toContain("Actually change plan to X")
+    expect(resolvedPayloads[1].text).toContain("Also skip tests")
+    expect(resolvedPayloads[1].text).toContain("file content")
+
     await bridge.disposeAll()
   })
 })

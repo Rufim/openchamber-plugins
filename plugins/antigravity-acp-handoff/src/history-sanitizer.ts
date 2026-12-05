@@ -227,6 +227,52 @@ export function extractToolResultsFromPrompt(
   return results
 }
 
+/**
+ * Extracts `user` messages that arrived after the last `assistant` turn (for
+ * example, user steering messages or `<background-result>` / `<system-update>`
+ * injections queued while a tool call was executing).
+ *
+ * Returns `assistantIndex` (index of the last `assistant` message in `prompt`,
+ * or `-1` if none) alongside each non-empty trailing user message so callers
+ * can deduplicate across continuation steps of the same assistant turn.
+ */
+export function extractTrailingUserMessages(prompt: LanguageModelV3Prompt): {
+  readonly assistantIndex: number
+  readonly messages: string[]
+} {
+  let assistantIndex = -1
+  for (let i = prompt.length - 1; i >= 0; i--) {
+    if (prompt[i].role === "assistant") {
+      assistantIndex = i
+      break
+    }
+  }
+  if (assistantIndex < 0) {
+    return { assistantIndex: -1, messages: [] }
+  }
+  const messages: string[] = []
+  for (let i = assistantIndex + 1; i < prompt.length; i++) {
+    const msg = prompt[i]
+    if (msg.role !== "user") continue
+    const blocks: AcpContentBlock[] = []
+    appendUserMessageBlocks(msg, blocks)
+    const parts: string[] = []
+    for (const b of blocks) {
+      if (b.type === "text") {
+        const stripped = b.text.replace(/<system-update>\s*<\/system-update>/g, "").trim()
+        if (stripped) parts.push(stripped)
+      } else if (b.type === "image") {
+        parts.push(`[attached image: ${b.mimeType}]`)
+      } else if (b.type === "resource_link") {
+        parts.push(`[attached file: ${b.name}]`)
+      }
+    }
+    const text = parts.join("\n").trim()
+    if (text) messages.push(text)
+  }
+  return { assistantIndex, messages }
+}
+
 function formatToolResultOutput(output: LanguageModelV3ToolResultOutput): {
   text: string
   isError: boolean
