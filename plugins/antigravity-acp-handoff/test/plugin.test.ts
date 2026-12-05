@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test"
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { Effect } from "effect"
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
-import type { AcpContentBlock, AcpProcessOptions, AcpSessionUpdate } from "../src/acp-client.js"
+import { AcpProcess, type AcpContentBlock, type AcpProcessOptions, type AcpSessionUpdate } from "../src/acp-client.js"
 import {
   ACP_PROVIDER_ID,
   STREAM_API_ERROR_ABORT_PATTERN,
@@ -14,10 +17,12 @@ import {
   synthesizeTitleFromPrompt,
 } from "../src/history-sanitizer.js"
 import { SessionBridgeManager } from "../src/session-bridge.js"
+import { McpRelayServer } from "../src/mcp-relay.js"
 
 function makeFakeCtx() {
   const store = new Map<string, unknown>()
   return {
+    store,
     location: { directory: "/tmp" },
     storage: {
       get: (k: string) => Effect.sync(() => store.get(k)),
@@ -617,7 +622,7 @@ describe("SessionBridgeManager lazy authenticate", () => {
 })
 
 describe("mid-turn user steering messages beside tool results", () => {
-  test("extractTrailingUserMessages extracts injected user messages after last assistant and ignores empty system-update", () => {
+  test("extractTrailingUserMessages extracts injected user messages, attachments, and unsanitized user text while ignoring empty system-update", () => {
     const prompt: LanguageModelV3Prompt = [
       { role: "user", content: [{ type: "text", text: "initial task" }] },
       {
@@ -629,16 +634,26 @@ describe("mid-turn user steering messages beside tool results", () => {
         content: [{ type: "tool-result", toolCallId: "c1", toolName: "shell", output: { type: "text", value: "done" } }],
       },
       { role: "user", content: [{ type: "text", text: "<system-update>\n\n</system-update>" }] },
-      { role: "user", content: [{ type: "text", text: "Stop and check file B instead" }] },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "Keep session_move untouched and inspect attachments" },
+          { type: "file", mediaType: "image/png", data: new Uint8Array([1, 2, 3]) } as any,
+          { type: "file", mediaType: "text/csv", filename: "data.csv", data: new Uint8Array([4]) } as any,
+        ],
+      },
     ]
     const extracted = extractTrailingUserMessages(prompt)
     expect(extracted.assistantIndex).toBe(1)
-    expect(extracted.messages).toEqual(["Stop and check file B instead"])
+    expect(extracted.messages).toEqual([
+      "Keep session_move untouched and inspect attachments\n[attached image: image/png]\n[attached file: data.csv (text/csv)]",
+    ])
   })
 
   test("forwards injected user steering message into waiting MCP tool result and deduplicates across batches", async () => {
     const bridge = new SessionBridgeManager(makeFakeCtx(), "/tmp", undefined, {
       idleProcessTimeoutMs: 0,
+      mcpRelayOptions: { enableNamespaceProxy: false },
     })
     const model = bridge.createLanguageModel("gemini-4-neon")
     const sessionID = "ses_steering_test"
@@ -738,6 +753,566 @@ describe("mid-turn user steering messages beside tool results", () => {
     expect(resolvedPayloads[1].text).not.toContain("Actually change plan to X")
     expect(resolvedPayloads[1].text).toContain("Also skip tests")
     expect(resolvedPayloads[1].text).toContain("file content")
+
+    await bridge.disposeAll()
+  })
+
+  // Red if unmatched dispatchedCallIds get fake "no output", steering attaches to non-last call,
+  // duplicate steering at a new position is dropped, or assistantIndex resets are ignored.
+  test("preserves unmatched parallel tool calls, attaches steering only to last resolved call, and handles repeated/edited steering", async () => {
+    const bridge = new SessionBridgeManager(makeFakeCtx(), "/tmp", undefined, {
+      idleProcessTimeoutMs: 0,
+      mcpRelayOptions: { enableNamespaceProxy: false },
+    })
+    const model = bridge.createLanguageModel("gemini-4-neon")
+    const sessionID = "ses_parallel_steering"
+    const s = (bridge as any).getOrCreateSession(sessionID)
+
+    const resolvedPayloads: Array<{ callId: string; text: string }> = []
+    const makePending = (id: string) => ({
+      toolCallId: id,
+      mcpName: "shell",
+      openCodeToolName: "shell",
+      args: {},
+      emittedToOpenCode: true,
+      resolved: false,
+      resolve: (res: any) => resolvedPayloads.push({ callId: id, text: res.content[0].text }),
+    })
+
+    const turn: any = {
+      bufferedParts: [],
+      partSeq: 0,
+      activeNativeTools: new Set<string>(),
+      relayedUpdateIds: new Set<string>(),
+      pendingMcpCalls: new Map<string, any>([
+        ["c1", makePending("c1")],
+        ["c2", makePending("c2")],
+        ["c3", makePending("c3")],
+      ]),
+      dispatchedCallIds: new Set<string>(["c1", "c2", "c3"]),
+      promptSettled: false,
+    }
+    s.activeTurn = turn
+
+    // Batch 1: arrives with ONLY c1+c2 (c3 still running!) -> c3 MUST remain pending; steering ONLY on c2 (last resolved)
+    const prompt1: LanguageModelV3Prompt = [
+      { role: "user", content: [{ type: "text", text: "go" }] },
+      {
+        role: "assistant",
+        content: [
+          { type: "tool-call", toolCallId: "c1", toolName: "shell", input: {} },
+          { type: "tool-call", toolCallId: "c2", toolName: "shell", input: {} },
+          { type: "tool-call", toolCallId: "c3", toolName: "shell", input: {} },
+        ],
+      },
+      {
+        role: "tool",
+        content: [
+          { type: "tool-result", toolCallId: "c1", toolName: "shell", output: { type: "text", value: "out1" } },
+          { type: "tool-result", toolCallId: "c2", toolName: "shell", output: { type: "text", value: "out2" } },
+        ],
+      },
+      { role: "user", content: [{ type: "text", text: "Steer A" }] },
+    ]
+    await model.doStream({
+      headers: { "x-opencode-session-id": sessionID, "x-opencode-request-kind": "primary" },
+      prompt: prompt1,
+    } as any)
+    turn.controller = undefined
+    turn.controllerCleanup = undefined
+
+    expect(resolvedPayloads.map((p) => p.callId)).toEqual(["c1", "c2"])
+    expect(resolvedPayloads[0].text).toBe("out1")
+    expect(resolvedPayloads[1].text).toContain("Steer A")
+    expect(turn.dispatchedCallIds.has("c3")).toBe(true)
+    expect(turn.pendingMcpCalls.has("c3")).toBe(true)
+
+    // Batch 2: c3 finishes with same assistantIndex, same first message, plus a repeated identical steering message -> MUST deliver the new repeated entry
+    const prompt2: LanguageModelV3Prompt = [
+      ...prompt1,
+      {
+        role: "tool",
+        content: [
+          { type: "tool-result", toolCallId: "c3", toolName: "shell", output: { type: "text", value: "out3" } },
+        ],
+      },
+      { role: "user", content: [{ type: "text", text: "Steer A" }] },
+    ]
+    await model.doStream({
+      headers: { "x-opencode-session-id": sessionID, "x-opencode-request-kind": "primary" },
+      prompt: prompt2,
+    } as any)
+    turn.controller = undefined
+    turn.controllerCleanup = undefined
+
+    expect(resolvedPayloads.length).toBe(3)
+    expect(resolvedPayloads[2].text).toContain("Steer A")
+    expect(resolvedPayloads[2].text).toContain("out3")
+
+    // Batch 3: in-place edit at index 1 under same assistantIndex (["Steer A","Steer A"] -> ["Steer A","Steer C"]) -> MUST deliver only "Steer C"
+    turn.dispatchedCallIds.add("c3b")
+    turn.pendingMcpCalls.set("c3b", makePending("c3b"))
+    const prompt2b: LanguageModelV3Prompt = [
+      ...prompt1,
+      {
+        role: "tool",
+        content: [
+          { type: "tool-result", toolCallId: "c3b", toolName: "shell", output: { type: "text", value: "out3b" } },
+        ],
+      },
+      { role: "user", content: [{ type: "text", text: "Steer C" }] },
+    ]
+    await model.doStream({
+      headers: { "x-opencode-session-id": sessionID, "x-opencode-request-kind": "primary" },
+      prompt: prompt2b,
+    } as any)
+    turn.controller = undefined
+    turn.controllerCleanup = undefined
+    expect(resolvedPayloads.length).toBe(4)
+    expect(resolvedPayloads[3].text).toContain("Steer C")
+    expect(resolvedPayloads[3].text).not.toContain("Steer A")
+
+    // Batch 4: new assistantIndex with a fresh tool call c4 and user steering repeating "Steer A" -> MUST deliver
+    turn.dispatchedCallIds.add("c4")
+    turn.pendingMcpCalls.set("c4", makePending("c4"))
+    turn.promptSettled = false
+    const prompt3: LanguageModelV3Prompt = [
+      ...prompt2b,
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: "c4", toolName: "shell", input: {} }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: "c4", toolName: "shell", output: { type: "text", value: "out4" } }] },
+      { role: "user", content: [{ type: "text", text: "Steer A" }] },
+    ]
+    const res3 = await model.doStream({
+      headers: { "x-opencode-session-id": sessionID, "x-opencode-request-kind": "primary" },
+      prompt: prompt3,
+    } as any)
+    turn.promptSettled = true
+    ;(bridge as any).finalizeTurnStop(s, turn)
+    const r3 = res3.stream.getReader()
+    while (!(await r3.read()).done) {}
+
+    expect(resolvedPayloads.length).toBe(5)
+    expect(resolvedPayloads[4].text).toContain("Steer A")
+    await bridge.disposeAll()
+  })
+})
+
+describe("workspace instructions delivery, session lifecycle, terminal tool_call, and relay auth", () => {
+  // Red if workspace_instructions are not delivered on fresh start, not re-sent on change,
+  // lost after a failed prompt, if setCodeMode tears down a live session, if stale acpSessionId
+  // updates leak into the active turn, or if forgetSession leaves disposed/stored state behind.
+  test("delivers <workspace_instructions>, filters stale sid updates, keeps live session on setCodeMode, and cleans up in forgetSession", async () => {
+    let failFirst = true
+    let disposedCount = 0
+    const seenPrompts: string[] = []
+    const createProc = (opts: AcpProcessOptions) => {
+      const fake: any = {
+        isClosed: false,
+        initialize: async () => ({}),
+        authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: "acp_instr_1" }),
+        loadSession: async () => ({ sessionId: "acp_instr_1" }),
+        setModel: async () => ({}),
+        setMode: async () => ({}),
+        prompt: async (_sid: string, blocks: AcpContentBlock[]) => {
+          seenPrompts.push(blocks.map((b) => (b.type === "text" ? b.text : "")).join("\n"))
+          if (failFirst) {
+            failFirst = false
+            throw new Error("transient failure")
+          }
+          // Emit one update for a stale session id (must be ignored) and one for active id
+          opts.onUpdate?.("acp_stale_other", {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "LEAKED_STALE" },
+          } as any)
+          opts.onUpdate?.("acp_instr_1", {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "ok" },
+          } as any)
+          return { stopReason: "end_turn" }
+        },
+        notifyCancel: () => {},
+        closeSession: async () => {},
+        killImmediate: () => { fake.isClosed = true },
+        dispose: async () => {
+          disposedCount++
+          fake.isClosed = true
+        },
+      }
+      return fake
+    }
+
+    const fakeCtx = makeFakeCtx()
+    const bridge = new SessionBridgeManager(fakeCtx, "/tmp", undefined, {
+      createProc,
+      idleProcessTimeoutMs: 0,
+      mcpRelayOptions: { enableNamespaceProxy: false },
+    })
+    const model = bridge.createLanguageModel("gemini-4-neon")
+    const sid = "ses_instr_lifecycle"
+    bridge.updateContextSnapshot(sid, { systemText: "Rule V1", agent: "build", tools: [] })
+
+    const runTurn = async (text: string) => {
+      const res = await model.doStream({
+        headers: { "x-opencode-session-id": sid, "x-opencode-request-kind": "primary" },
+        prompt: [{ role: "user", content: [{ type: "text", text }] }],
+      } as any)
+      const reader = res.stream.getReader()
+      let out = ""
+      while (true) {
+        const chunk = await reader.read()
+        if (chunk.done) break
+        if (chunk.value.type === "text-delta") out += chunk.value.delta
+      }
+      return out
+    }
+
+    // Turn 1 fails -> lastInstructionsSent MUST NOT be committed
+    await runTurn("first")
+    // Turn 2 succeeds -> MUST include Rule V1 and ignore LEAKED_STALE from stale sid
+    const reply2 = await runTurn("second")
+    expect(reply2).toBe("ok")
+    // Turn 3 with same Rule V1 -> MUST NOT repeat
+    await runTurn("third")
+    // Turn 4 with updated Rule V2 -> MUST re-send Rule V2
+    bridge.updateContextSnapshot(sid, { systemText: "Rule V2", agent: "build", tools: [] })
+    await runTurn("fourth")
+
+    expect(seenPrompts.length).toBe(4)
+    expect(seenPrompts[0]).toContain("<workspace_instructions>\nRule V1")
+    expect(seenPrompts[1]).toContain("<workspace_instructions>\nRule V1")
+    expect(seenPrompts[2]).not.toContain("<workspace_instructions>")
+    expect(seenPrompts[3]).toContain("<workspace_instructions>\nRule V2")
+
+    // setCodeMode no-op must NOT tear down the live session
+    expect(bridge.getState(sid).connected).toBe(true)
+    await bridge.setCodeMode(sid, false)
+    expect(bridge.getState(sid).connected).toBe(true)
+
+    // forgetSession disposes proc, clears persisted storage, and removes session from map
+    expect(bridge.hasSession(sid)).toBe(true)
+    expect(fakeCtx.store.size).toBeGreaterThan(0)
+    await bridge.forgetSession(sid)
+    expect(bridge.hasSession(sid)).toBe(false)
+    expect(disposedCount).toBe(1)
+    expect(fakeCtx.store.size).toBe(0)
+
+    await bridge.disposeAll()
+  })
+
+  // Red if any terminal status on initial tool_call leaves callId stuck in activeNativeTools or drops isError
+  test("initial tool_call with any terminal status clears activeNativeTools and sets isError accurately", () => {
+    const bridge = new SessionBridgeManager(makeFakeCtx(), "/tmp", undefined, {
+      idleProcessTimeoutMs: 0,
+      mcpRelayOptions: { enableNamespaceProxy: false },
+    })
+    const s = (bridge as any).getOrCreateSession("ses_term_tc")
+    const cases: Array<{ status: string; expectError: boolean }> = [
+      { status: "completed", expectError: false },
+      { status: "failed", expectError: true },
+      { status: "error", expectError: true },
+      { status: "cancelled", expectError: true },
+    ]
+    for (const tc of cases) {
+      const turn: any = {
+        bufferedParts: [],
+        partSeq: 0,
+        activeNativeTools: new Set<string>(),
+        relayedUpdateIds: new Set<string>(),
+        pendingMcpCalls: new Map(),
+        dispatchedCallIds: new Set<string>(),
+        promptSettled: false,
+      }
+      s.activeTurn = turn
+      ;(bridge as any).handleAcpUpdate(s, {
+        sessionUpdate: "tool_call",
+        toolCallId: `nat_${tc.status}`,
+        name: "search",
+        status: tc.status,
+        rawInput: { q: "x" },
+      })
+      expect(turn.activeNativeTools.size).toBe(0)
+      const resultPart = turn.bufferedParts.find((p: any) => p.type === "tool-result")
+      expect(resultPart).toBeDefined()
+      expect(resultPart.isError).toBe(tc.expectError)
+    }
+  })
+
+  // Red if McpRelayServer skips Bearer auth check or mishandles exact maxBodyBytes boundary
+  test("McpRelayServer enforces Bearer token authorization and exact maxBodyBytes boundary", async () => {
+    const exactOkBody = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} })
+    const relay = new McpRelayServer(
+      {
+        getTools: () => [{ name: "ping", description: "p", inputSchema: { type: "object", properties: {} } }],
+        callTool: async () => ({ content: [{ type: "text", text: "pong" }] }),
+      },
+      { maxBodyBytes: Buffer.byteLength(exactOkBody), enableNamespaceProxy: false },
+    )
+    await relay.start()
+    try {
+      const url = relay.urlForSession("ses_auth")
+
+      const noAuth = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: exactOkBody })
+      expect(noAuth.status).toBe(401)
+
+      const badAuth = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer wrong-token" },
+        body: exactOkBody,
+      })
+      expect(badAuth.status).toBe(401)
+
+      // Exact boundary (maxBodyBytes) -> 200
+      const goodAuth = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${relay.token}` },
+        body: exactOkBody,
+      })
+      expect(goodAuth.status).toBe(200)
+      const json: any = await goodAuth.json()
+      expect(json.result.tools[0].name).toBe("ping")
+
+      // maxBodyBytes + 1 -> 413
+      const overByOne = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${relay.token}` },
+        body: `${exactOkBody} `,
+      })
+      expect(overByOne.status).toBe(413)
+    } finally {
+      await relay.stop()
+    }
+  })
+
+  // Red if AcpProcess.dispose() skips waiting on exitPromise after killImmediate() or fails to SIGKILL SIGTERM-ignoring child within 500ms escalation
+  test.skipIf(process.platform === "win32")(
+    "AcpProcess.dispose waits for SIGKILL escalation on a SIGTERM-ignoring process",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "acp-kill-test-"))
+      const script = join(dir, "stub-agy.sh")
+      writeFileSync(script, "#!/bin/sh\ntrap '' TERM\nsleep 60\n", "utf8")
+      chmodSync(script, 0o755)
+      try {
+        const proc = new AcpProcess({ cwd: dir, binaryPath: script })
+        const pid = (proc as any).proc.pid as number
+        const t0 = Date.now()
+        proc.killImmediate()
+        await proc.dispose()
+        const elapsed = Date.now() - t0
+        expect(elapsed).toBeGreaterThanOrEqual(400)
+        expect(elapsed).toBeLessThan(2_500)
+        expect(proc.isClosed).toBe(true)
+        expect((proc as any).exited).toBe(true)
+        expect(() => process.kill(pid, 0)).toThrow()
+        // Second dispose returns immediately
+        const t1 = Date.now()
+        await proc.dispose()
+        expect(Date.now() - t1).toBeLessThan(100)
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    },
+  )
+
+  // Red if default enableNamespaceProxy flips to false when options are omitted
+  test("McpRelayServer enables namespace proxy by default", () => {
+    const relay = new McpRelayServer({
+      getTools: () => [],
+      callTool: async () => ({ content: [{ type: "text", text: "" }] }),
+    })
+    expect((relay as any).enableNamespaceProxy).toBe(true)
+  })
+
+  // Red if fileDataToBase64 rejects multi-parameter or parameterless data: URLs or accepts empty payloads
+  test("buildThinAcpPromptBlocks parses data URLs with extra parameters or empty mime", () => {
+    const cases: Array<{ label: string; data: string; expectImage: boolean; expectedData?: string }> = [
+      { label: "with charset param", data: "data:image/png;charset=utf-8;base64,YWJj", expectImage: true, expectedData: "YWJj" },
+      { label: "empty mime", data: "data:;base64,ZGVm", expectImage: true, expectedData: "ZGVm" },
+      { label: "plain data URL", data: "data:image/png;base64,MTIz", expectImage: true, expectedData: "MTIz" },
+      { label: "empty payload after header", data: "data:image/png;base64,", expectImage: false },
+    ]
+    for (const c of cases) {
+      const blocks = buildThinAcpPromptBlocks([
+        {
+          role: "user",
+          content: [{ type: "file", mediaType: "image/png", data: c.data }],
+        },
+      ] as LanguageModelV3Prompt)
+      const img = blocks.find((b) => b.type === "image")
+      if (c.expectImage) {
+        expect(img, c.label).toBeDefined()
+        expect((img as any).data, c.label).toBe(c.expectedData)
+      } else {
+        expect(img, c.label).toBeUndefined()
+      }
+    }
+  })
+
+  // Red if aborted MCP call removes dispatchedCallId, if prompt error during tool-result wait drops activeTurn or duplicates error,
+  // or if recreating a proc after idle-reap skips setModel when resumeSession succeeds and s.lastModelId already matches.
+  test("handles MCP abort cleanly, delivers prompt error once on tool continuation, and re-applies setModel on recreated proc", async () => {
+    let setModelCalls = 0
+    let newSessionCalls = 0
+    let resumeCalls = 0
+    let procSeq = 0
+    let failNextPrompt = false
+    let rejectPrompt: ((err: Error) => void) | undefined
+    let bridgeRef: SessionBridgeManager | undefined
+    const createProc = (opts: AcpProcessOptions) => {
+      const id = ++procSeq
+      const fake: any = {
+        isClosed: false,
+        initialize: async () => ({}),
+        authenticate: async () => ({}),
+        newSession: async () => {
+          newSessionCalls++
+          return { sessionId: `acp_m_${id}` }
+        },
+        // Succeed on resumeSession with sessionId so recreated proc exercises appliedModelByProc (freshSession === false)
+        resumeSession: async (req: { sessionId: string }) => {
+          resumeCalls++
+          return { sessionId: req.sessionId }
+        },
+        setModel: async () => {
+          setModelCalls++
+          return {}
+        },
+        setMode: async () => ({}),
+        prompt: async (sid: string) => {
+          if (failNextPrompt) {
+            failNextPrompt = false
+            // Trigger an incoming MCP call so the turn flushes a tool-call and detaches its stream controller
+            void (bridgeRef as any).handleIncomingMcpCall(
+              "ses_final_regressions",
+              "shell",
+              { command: "echo mid" },
+              new AbortController().signal,
+            )
+            return await new Promise((_resolve, reject) => {
+              rejectPrompt = reject
+            })
+          }
+          opts.onUpdate?.(sid, {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: `reply-${id}` },
+          } as any)
+          return { stopReason: "end_turn" }
+        },
+        notifyCancel: () => {},
+        closeSession: async () => {},
+        killImmediate: () => { fake.isClosed = true },
+        dispose: async () => { fake.isClosed = true },
+      }
+      return fake
+    }
+
+    const bridge = new SessionBridgeManager(makeFakeCtx(), "/tmp", undefined, {
+      createProc,
+      idleProcessTimeoutMs: 0,
+      mcpRelayOptions: { enableNamespaceProxy: false },
+    })
+    bridgeRef = bridge
+    const model = bridge.createLanguageModel("gemini-4-neon")
+    const sid = "ses_final_regressions"
+
+    // 1. Re-apply setModel after proc is disposed/recreated even when resumeSession succeeds and s.lastModelId matches
+    const r1 = await model.doStream({
+      headers: { "x-opencode-session-id": sid, "x-opencode-request-kind": "primary" },
+      prompt: [{ role: "user", content: [{ type: "text", text: "turn 1" }] }],
+    } as any)
+    for (const reader = r1.stream.getReader(); !(await reader.read()).done; ) {}
+    expect(newSessionCalls).toBe(1)
+    expect(resumeCalls).toBe(0)
+    expect(setModelCalls).toBe(1)
+
+    // Simulate idle reap disposing proc while keeping s.lastModelId and acpSessionId intact
+    const s = (bridge as any).getOrCreateSession(sid)
+    s.proc.isClosed = true
+    s.proc = undefined
+    const r2 = await model.doStream({
+      headers: { "x-opencode-session-id": sid, "x-opencode-request-kind": "primary" },
+      prompt: [{ role: "user", content: [{ type: "text", text: "turn 2" }] }],
+    } as any)
+    for (const reader = r2.stream.getReader(); !(await reader.read()).done; ) {}
+    expect(newSessionCalls).toBe(1)
+    expect(resumeCalls).toBe(1)
+    expect(setModelCalls).toBe(2)
+
+    // Turn 3 on the same live proc with the same model must NOT call setModel again
+    const r3 = await model.doStream({
+      headers: { "x-opencode-session-id": sid, "x-opencode-request-kind": "primary" },
+      prompt: [{ role: "user", content: [{ type: "text", text: "turn 3" }] }],
+    } as any)
+    for (const reader = r3.stream.getReader(); !(await reader.read()).done; ) {}
+    expect(newSessionCalls).toBe(1)
+    expect(resumeCalls).toBe(1)
+    expect(setModelCalls).toBe(2)
+
+    // 2. Aborting HTTP MCP call keeps dispatchedCallId so continuation doStream settles cleanly
+    const ac = new AbortController()
+    const turnAbort: any = {
+      bufferedParts: [],
+      partSeq: 0,
+      activeNativeTools: new Set<string>(),
+      relayedUpdateIds: new Set<string>(),
+      pendingMcpCalls: new Map(),
+      dispatchedCallIds: new Set<string>(),
+      promptSettled: false,
+    }
+    s.activeTurn = turnAbort
+    const callPromise = (bridge as any).handleIncomingMcpCall(sid, "shell", { command: "echo hi" }, ac.signal)
+    const callId = [...turnAbort.pendingMcpCalls.keys()][0]
+    turnAbort.dispatchedCallIds.add(callId)
+    ac.abort()
+    const abortedRes = await callPromise
+    expect(abortedRes.isError).toBe(true)
+    expect(turnAbort.pendingMcpCalls.size).toBe(0)
+    expect(turnAbort.dispatchedCallIds.has(callId)).toBe(true)
+    s.activeTurn = undefined
+
+    // 3. Real proc.prompt rejection while awaitingToolResult keeps activeTurn and delivers error exactly ONCE
+    failNextPrompt = true
+    const rTool = await model.doStream({
+      headers: { "x-opencode-session-id": sid, "x-opencode-request-kind": "primary" },
+      prompt: [{ role: "user", content: [{ type: "text", text: "run tool" }] }],
+    } as any)
+    const toolTurnParts: any[] = []
+    for (const reader = rTool.stream.getReader(); ; ) {
+      const chunk = await reader.read()
+      if (chunk.done) break
+      toolTurnParts.push(chunk.value)
+    }
+    const toolCallPart = toolTurnParts.find((p) => p.type === "tool-call")
+    expect(toolCallPart).toBeDefined()
+    expect(s.activeTurn).toBeDefined()
+    expect(s.activeTurn.controller).toBeUndefined()
+    expect(s.activeTurn.dispatchedCallIds.has(toolCallPart.toolCallId)).toBe(true)
+
+    // Reject the in-flight proc.prompt while OpenCode is executing the tool (awaitingToolResult === true)
+    rejectPrompt!(new Error("prompt failed mid-tool"))
+    await new Promise((r) => setTimeout(r, 10))
+    expect(s.activeTurn).toBeDefined()
+    expect(s.activeTurn.promptSettled).toBe(true)
+    expect(s.activeTurn.bufferedParts.filter((p: any) => p.type === "error")).toHaveLength(0)
+
+    const rErr = await model.doStream({
+      headers: { "x-opencode-session-id": sid, "x-opencode-request-kind": "primary" },
+      prompt: [
+        { role: "user", content: [{ type: "text", text: "run tool" }] },
+        { role: "assistant", content: [{ type: "tool-call", toolCallId: toolCallPart.toolCallId, toolName: "shell", input: {} }] },
+        { role: "tool", content: [{ type: "tool-result", toolCallId: toolCallPart.toolCallId, toolName: "shell", output: { type: "text", value: "ok" } }] },
+      ],
+    } as any)
+    const parts: any[] = []
+    for (const reader = rErr.stream.getReader(); ; ) {
+      const chunk = await reader.read()
+      if (chunk.done) break
+      parts.push(chunk.value)
+    }
+    const errorParts = parts.filter((p) => p.type === "error")
+    expect(errorParts).toHaveLength(1)
+    expect(String(errorParts[0].error?.message ?? errorParts[0].error)).toContain("prompt failed mid-tool")
+    expect(s.activeTurn).toBeUndefined()
 
     await bridge.disposeAll()
   })

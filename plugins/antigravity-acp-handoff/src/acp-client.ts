@@ -454,6 +454,8 @@ export class AcpProcess {
   private decoder = new StringDecoder("utf8")
   private stderrLines: string[] = []
   private closed = false
+  private exited = false
+  private exitPromise: Promise<void>
 
   constructor(private readonly options: AcpProcessOptions) {
     const args = ["acp", "--stdio", "--process-per-session"]
@@ -473,6 +475,20 @@ export class AcpProcess {
       stdio: ["pipe", "pipe", "pipe"],
       env: buildAgySpawnEnv(),
     })
+
+    // Prevent unhandled EPIPE / stream errors when agy exits mid-write.
+    this.proc.stdin.on("error", () => {})
+    this.proc.stdout.on("error", () => {})
+    this.proc.stderr.on("error", () => {})
+
+    let resolveExit!: () => void
+    this.exitPromise = new Promise<void>((r) => {
+      resolveExit = r
+    })
+    const markExited = () => {
+      this.exited = true
+      resolveExit()
+    }
 
     this.proc.stdout.on("data", (chunk: Buffer) => {
       this.buffer += this.decoder.write(chunk)
@@ -495,6 +511,7 @@ export class AcpProcess {
 
     this.proc.on("error", (err) => {
       this.closed = true
+      markExited()
       if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
         this.failAllPending(new AgyNotFoundError(binary))
         return
@@ -504,6 +521,7 @@ export class AcpProcess {
 
     this.proc.on("exit", (code, signal) => {
       this.closed = true
+      markExited()
       const tail = this.stderrLines.join("\n")
       this.failAllPending(
         new Error(
@@ -606,8 +624,10 @@ export class AcpProcess {
   }
 
   private write(payload: unknown): void {
-    if (this.closed || !this.proc.stdin.writable) return
-    this.proc.stdin.write(`${JSON.stringify(payload)}\n`)
+    if (this.closed || this.proc.stdin.destroyed || !this.proc.stdin.writable) return
+    try {
+      this.proc.stdin.write(`${JSON.stringify(payload)}\n`)
+    } catch {}
   }
 
   request<T = any>(method: string, params: unknown, timeoutMs?: number): Promise<T> {
@@ -749,10 +769,12 @@ export class AcpProcess {
     } catch {}
     if (process.platform === "win32" && this.proc.pid) {
       try {
-        spawn("taskkill", ["/PID", String(this.proc.pid), "/T", "/F"], {
+        const killer = spawn("taskkill", ["/PID", String(this.proc.pid), "/T", "/F"], {
           stdio: "ignore",
           windowsHide: true,
-        }).unref?.()
+        })
+        killer.once("error", () => {})
+        killer.unref?.()
       } catch {}
     }
     try {
@@ -779,16 +801,19 @@ export class AcpProcess {
   }
 
   async dispose(): Promise<void> {
-    if (this.closed) return
-    this.closed = true
-    this.failAllPending(new Error("AcpProcess disposed"))
-    this.killTree(false)
+    if (!this.closed) {
+      this.closed = true
+      this.failAllPending(new Error("AcpProcess disposed"))
+      this.killTree(false)
+    }
+    if (this.exited) return
     await new Promise<void>((resolve) => {
       const timer = setTimeout(() => {
         this.killTree(true)
         resolve()
       }, 1_500)
-      this.proc.once("exit", () => {
+      timer.unref?.()
+      this.exitPromise.then(() => {
         clearTimeout(timer)
         resolve()
       })

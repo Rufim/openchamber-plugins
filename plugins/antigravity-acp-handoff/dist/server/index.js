@@ -147,11 +147,13 @@ export default Plugin.define({
                     return Effect.void;
                 }
                 return Effect.promise(async ()=>{
-                    if (evt.type === "session.deleted") {
-                        await bridge.resetSession(sid);
-                        return;
-                    }
-                    await bridge.handleInterrupt(sid, evt.type === "session.execution.interrupted" ? "Interrupted by user" : "Session execution failed");
+                    try {
+                        if (evt.type === "session.deleted") {
+                            await bridge.forgetSession(sid);
+                            return;
+                        }
+                        await bridge.handleInterrupt(sid, evt.type === "session.execution.interrupted" ? "Interrupted by user" : "Session execution failed");
+                    } catch  {}
                 });
             }), Effect.catch(()=>Effect.void)));
             yield* Effect.logInfo("Antigravity ACP plugin loaded", {

@@ -55,7 +55,7 @@
    // Fast mode. The `-fast` suffix is OUR marker, not a model name Anthropic
    // serves: `parseModelId` strips it before `--model` and turns it into
    // `--settings {"fastMode":true}` on the spawn. Retired `-fast` model strings
-@@ -7026,9 +6980,40 @@
+@@ -7026,9 +6980,37 @@
    const seen = /* @__PURE__ */ new Set();
    const unknown = [];
    const collided = [];
@@ -67,20 +67,18 @@
    for (const raw of requested) {
      const name = String(raw).trim();
      if (!name) continue;
-+    // PATCH(local): glob entries. Upstream matches exact ids only, so
-+    // OpenChamber's `openchamber` / `openchamber_web` had to be listed by
-+    // hand and a rename or a new tool silently dropped out of the set.
-+    // `openchamber*` keeps covering them. `execute` (Code Mode) is never
-+    // taken by a glob: forwarding it stays an explicit, named decision.
++    // PATCH(local): 01 globs v2 — glob entries for proxyOpencodeTools.
++    // `execute` (Code Mode) is never matched by a glob: forwarding it stays explicit.
 +    if (name.includes("*")) {
 +      const re = new RegExp(
 +        `^${name.split("*").map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join(".*")}$`,
 +        "i"
 +      );
-+      let matched = 0;
++      let matchedAny = false;
 +      for (const item of byLowerId.values()) {
 +        if (item.id === "execute") continue;
 +        if (!re.test(item.id)) continue;
++        matchedAny = true;
 +        if (taken.has(item.id)) {
 +          collided.push(item.id);
 +          continue;
@@ -88,83 +86,202 @@
 +        if (seen.has(item.id)) continue;
 +        seen.add(item.id);
 +        out.push(defFromItem(item));
-+        matched++;
 +      }
-+      if (matched === 0) unknown.push(name);
++      if (!matchedAny) unknown.push(name);
 +      continue;
 +    }
      const item = byLowerId.get(name.toLowerCase());
      if (!item) {
        unknown.push(name);
-@@ -9319,6 +9304,67 @@
+@@ -7048,11 +7030,7 @@
+       log.warn("Code Mode execute not forwarded: no model-visible input schema");
+       continue;
+     }
+-    out.push({
+-      name: item.id,
+-      description: typeof item.description === "string" ? item.description : "",
+-      inputSchema: item.parameters && typeof item.parameters === "object" ? item.parameters : { type: "object", properties: {} }
+-    });
++    out.push(defFromItem(item));
+   }
+   if (unknown.length > 0) {
+     log.warn("ignoring unknown proxyOpencodeTools entries", {
+@@ -9319,6 +9297,174 @@
      merged.set(toKey, { ...record, updatedAt: Date.now() });
    });
  }
-+// PATCH(local): when `claude` is a remote SSH wrapper (e.g. a devbox VM shim),
-+// session transcripts live on the remote host under ~/.claude/projects/, not
-+// on the local filesystem. A local existsSync() always returns false after a
-+// restart and drops --resume into a truncated text replay. Check local first;
-+// only if missing locally and cliPath resolves to an SSH wrapper script (or
-+// CLAUDE_CODE_SSH_HOST is set), probe the remote host for <sessionId>.jsonl.
++// PATCH(local): 09 remote resume v2 — batch-list remote ~/.claude/projects/*.jsonl
++// when `claude` is an SSH wrapper script (or CLAUDE_CODE_SSH_HOST is set).
++// Matches by basename because VM shims may remap host cwd into a single VM root.
++var REMOTE_HOST_TTL_MS = 6e4;
++var REMOTE_TRANSCRIPT_TTL_MS = 3e4;
++var REMOTE_MISS_DEBOUNCE_MS = 5e3;
 +var __remoteSshHostCache = /* @__PURE__ */ new Map();
-+function resolveRemoteSshHost(cliPath) {
++var __remoteTranscriptCache = /* @__PURE__ */ new Map();
++function parseSshHostFromWrapper(text) {
++  if (!text || !text.startsWith("#!")) return null;
++  const body = text.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
++  const patterns = [
++    /\bssh\s+(?:-[a-zA-Z]\s+[^\s]+\s+|-[^\s]+\s+|"\$\{[^}]+\}"\s+)*([a-zA-Z0-9][a-zA-Z0-9._@-]*)\s+["'$]/,
++    /\bexec\s+ssh\s+(?:-[a-zA-Z]\s+[^\s]+\s+|-[^\s]+\s+|"\$\{[^}]+\}"\s+)*([a-zA-Z0-9][a-zA-Z0-9._@-]*)\b/
++  ];
++  for (const re of patterns) {
++    const m = body.match(re);
++    if (m && !m[1].startsWith("-")) return m[1];
++  }
++  return null;
++}
++function resolveRemoteSshHost(cliPath, deps = {}) {
 +  const explicit = process.env.CLAUDE_CODE_SSH_HOST?.trim();
 +  if (explicit) return explicit;
++  const now = deps.now ?? Date.now;
 +  const key = String(cliPath || "claude");
-+  if (__remoteSshHostCache.has(key)) return __remoteSshHostCache.get(key);
++  const cached = __remoteSshHostCache.get(key);
++  if (cached) {
++    const age = now() - cached.at;
++    if (age >= 0 && age < REMOTE_HOST_TTL_MS) return cached.host;
++  }
 +  let host = null;
 +  try {
-+    const fsMod = process.getBuiltinModule?.("fs");
-+    const pathMod = process.getBuiltinModule?.("path");
-+    if (fsMod && pathMod) {
-+      let resolved = key;
-+      if (!pathMod.isAbsolute(resolved)) {
-+        for (const dir of (process.env.PATH || "").split(pathMod.delimiter)) {
-+          if (!dir) continue;
-+          const cand = pathMod.join(dir, resolved);
-+          if (fsMod.existsSync(cand)) { resolved = cand; break; }
-+        }
++    const fsMod = deps.fs ?? process.getBuiltinModule?.("fs");
++    const pathMod = deps.path ?? process.getBuiltinModule?.("path");
++    const resolveExec = (target) => {
++      if (!target || !fsMod || !pathMod) return null;
++      if (pathMod.isAbsolute(target)) return fsMod.existsSync(target) ? target : null;
++      for (const dir of (process.env.PATH || "").split(pathMod.delimiter)) {
++        if (!dir) continue;
++        const cand = pathMod.join(dir, target);
++        if (fsMod.existsSync(cand)) return cand;
 +      }
-+      const st = fsMod.statSync(resolved);
-+      if (st.isFile() && st.size > 0 && st.size < 65536) {
-+        const text = fsMod.readFileSync(resolved, "utf8");
-+        if (text.startsWith("#!")) {
-+          const body = text.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
-+          const m = body.match(/\bssh\s+(?:-[a-zA-Z]\s+[^\s]+\s+|-[^\s]+\s+)*([a-zA-Z0-9][a-zA-Z0-9._@-]*)\s+["']/);
-+          if (m) host = m[1];
-+        }
++      return null;
++    };
++    let current = resolveExec(key);
++    for (let depth = 0; depth < 2 && current; depth++) {
++      const st = fsMod.statSync(current);
++      if (!st.isFile() || st.size <= 0 || st.size >= 65536) break;
++      const text = fsMod.readFileSync(current, "utf8");
++      if (!text.startsWith("#!")) break;
++      host = parseSshHostFromWrapper(text);
++      if (host) break;
++      const body = text.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
++      const execHop = body.match(/\bexec\s+"?(\/[^\s"']+)"?/);
++      if (execHop && execHop[1] !== current) {
++        current = resolveExec(execHop[1]);
++        continue;
 +      }
++      if (/\bssh\b/.test(body)) {
++        log.warn("claude wrapper mentions ssh but remote host could not be parsed; set CLAUDE_CODE_SSH_HOST", { cliPath: current });
++      }
++      break;
 +    }
 +  } catch {
 +  }
-+  __remoteSshHostCache.set(key, host);
++  __remoteSshHostCache.set(key, { host, at: now() });
 +  return host;
 +}
-+function transcriptExistsAt(filePath, cliPath) {
-+  const fsMod = process.getBuiltinModule?.("fs");
-+  if (fsMod?.existsSync(filePath)) return true;
-+  const sshHost = resolveRemoteSshHost(cliPath);
-+  if (!sshHost) return false;
++function remoteProjectsDirExpr() {
++  const customDir = process.env.CLAUDE_CODE_SSH_PROJECTS_DIR?.trim();
++  return customDir && /^[A-Za-z0-9_.\/$~-]+$/.test(customDir) ? `"${customDir}"` : '"$HOME/.claude/projects"';
++}
++function fetchRemoteTranscriptSet(sshHost, projectsDir, deps = {}, forceRefresh = false) {
++  const now = deps.now ?? Date.now;
++  const cacheKey = `${sshHost}::${projectsDir}`;
++  const cached = __remoteTranscriptCache.get(cacheKey);
++  if (cached && !forceRefresh) {
++    const age = now() - cached.at;
++    const ttl = cached.ok ? REMOTE_TRANSCRIPT_TTL_MS : REMOTE_MISS_DEBOUNCE_MS;
++    if (age >= 0 && age < ttl) return { files: cached.files, at: cached.at, ok: cached.ok };
++  }
++  const files = /* @__PURE__ */ new Set();
++  let ok = false;
 +  try {
-+    const pathMod = process.getBuiltinModule?.("path");
-+    const cpMod = process.getBuiltinModule?.("child_process");
-+    if (!pathMod || !cpMod) return false;
-+    const base = pathMod.basename(filePath);
-+    if (!/^[A-Za-z0-9._-]+\.jsonl$/.test(base)) return false;
++    const pathMod = deps.path ?? process.getBuiltinModule?.("path");
++    const cpMod = deps.cp ?? process.getBuiltinModule?.("child_process");
++    if (!pathMod || !cpMod) return { files, at: now(), ok: false };
++    const remoteCmd = `find ${projectsDir} -maxdepth 2 -name '*.jsonl' 2>/dev/null`;
 +    const r = cpMod.spawnSync(
 +      "ssh",
-+      ["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=2", sshHost, `find "$HOME/.claude/projects" -maxdepth 2 -name '${base}' -print -quit | grep -q .`],
-+      { stdio: "ignore", timeout: 3500 }
++      ["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=2", sshHost, remoteCmd],
++      { encoding: "utf8", timeout: 2500 }
++    );
++    if (r.status === 0 && typeof r.stdout === "string") {
++      ok = true;
++      for (const line of r.stdout.split("\n")) {
++        const trimmed = line.trim();
++        if (trimmed) files.add(pathMod.basename(trimmed));
++      }
++    } else {
++      log.warn("remote transcript check via ssh failed", {
++        sshHost,
++        status: r.status,
++        error: r.error ? String(r.error.message ?? r.error) : void 0
++      });
++    }
++  } catch (err) {
++    log.warn("remote transcript check threw", { sshHost, error: String(err) });
++  }
++  const at = now();
++  __remoteTranscriptCache.set(cacheKey, { files, ok, at });
++  return { files, at, ok };
++}
++function transcriptExistsAt(filePath, cliPath, deps = {}) {
++  const localExists = deps.existsSync ?? existsSync2 ?? process.getBuiltinModule?.("fs")?.existsSync;
++  if (localExists?.(filePath)) return true;
++  const sshHost = resolveRemoteSshHost(cliPath, deps);
++  if (!sshHost) return false;
++  const pathMod = deps.path ?? process.getBuiltinModule?.("path");
++  if (!pathMod) return false;
++  const base = pathMod.basename(filePath);
++  if (!/^[A-Za-z0-9._-]+\.jsonl$/.test(base)) return false;
++  const projectsDir = remoteProjectsDirExpr();
++  const now = deps.now ?? Date.now;
++  let snap = fetchRemoteTranscriptSet(sshHost, projectsDir, deps, false);
++  if (snap.files.has(base)) return true;
++  // Refresh on miss if cached listing is older than debounce window so freshly
++  // created transcripts are not hidden for the full 30s TTL.
++  if (snap.ok && now() - snap.at >= REMOTE_MISS_DEBOUNCE_MS) {
++    snap = fetchRemoteTranscriptSet(sshHost, projectsDir, deps, true);
++    if (snap.files.has(base)) return true;
++  }
++  return false;
++}
++function siblingTranscriptExists(filePath, cliPath, crossAccount, siblingCwd, deps = {}) {
++  // crossAccount and siblingCwd trigger local carryTranscriptToAccount file copies,
++  // so those must verify local existence; same-account same-cwd uses --resume directly.
++  if (crossAccount || siblingCwd) {
++    const localExists = deps.existsSync ?? existsSync2 ?? process.getBuiltinModule?.("fs")?.existsSync;
++    return !!localExists?.(filePath);
++  }
++  return transcriptExistsAt(filePath, cliPath, deps);
++}
++function remoteTranscriptHoldsEntry(filePath, uuid, cliPath, deps = {}) {
++  const sshHost = resolveRemoteSshHost(cliPath, deps);
++  if (!sshHost) return null;
++  if (!transcriptExistsAt(filePath, cliPath, deps)) return null;
++  const pathMod = deps.path ?? process.getBuiltinModule?.("path");
++  const cpMod = deps.cp ?? process.getBuiltinModule?.("child_process");
++  if (!pathMod || !cpMod) return null;
++  const base = pathMod.basename(filePath);
++  if (!/^[A-Za-z0-9._-]+\.jsonl$/.test(base) || !/^[A-Za-z0-9._-]+$/.test(String(uuid ?? ""))) {
++    return false;
++  }
++  const projectsDir = remoteProjectsDirExpr();
++  const cmd = `find ${projectsDir} -maxdepth 2 -name '${base}' -exec grep -qF '"uuid":"${uuid}"' {} +`;
++  try {
++    const r = cpMod.spawnSync(
++      "ssh",
++      ["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=2", sshHost, cmd],
++      { stdio: "ignore", timeout: 2500 }
 +    );
 +    return r.status === 0;
 +  } catch {
-+    return false;
++    return null;
 +  }
 +}
  function findResumePoint(opts) {
    const record = load2().get(opts.sessionKey);
    if (!record) {
-@@ -9337,7 +9383,7 @@
+@@ -9337,7 +9483,7 @@
    if (!continuesRecordedConversation(record.chain, opts.prompt, { version: record.version ?? 1 })) {
      return refuse("conversation-changed");
    }
@@ -173,7 +290,7 @@
      return refuse("transcript-gone");
    }
    return { claudeSessionId: record.claudeSessionId, matched: record.chain.length };
-@@ -9362,7 +9408,7 @@
+@@ -9362,7 +9508,7 @@
        refusal = "parent-still-writing";
        continue;
      }
@@ -182,48 +299,142 @@
        refusal = "transcript-gone";
        continue;
      }
-@@ -9426,7 +9472,7 @@
+@@ -9426,7 +9572,7 @@
      }
      const keyCwd = sessionKeyCwd(key);
      const siblingCwd = keyCwd !== void 0 && keyCwd !== sessionKeyCwd(opts.sessionKey) ? keyCwd : void 0;
 -    if (!existsSync2(opts.transcriptPath(record.claudeSessionId, record.configDir, siblingCwd))) {
-+    if (!((crossAccount || siblingCwd) ? process.getBuiltinModule?.("fs")?.existsSync(opts.transcriptPath(record.claudeSessionId, record.configDir, siblingCwd)) : transcriptExistsAt(opts.transcriptPath(record.claudeSessionId, record.configDir, siblingCwd), opts.cliPath))) {
++    if (!siblingTranscriptExists(opts.transcriptPath(record.claudeSessionId, record.configDir, siblingCwd), opts.cliPath, crossAccount, siblingCwd)) {
        refusal = "sibling-transcript-gone";
        continue;
      }
-@@ -9721,7 +9767,13 @@
+@@ -9698,6 +9844,68 @@
+ function isAgentsName(name) {
+   return basename(name) === "AGENTS.md";
+ }
++// PATCH(local): 08 single agents v2 — extract absolute instruction paths from
++// OpenCode's top-level `Instructions from: <absPath>` headers followed by body
++// content, shared by composeAppendedSystemPrompt and planNativeMemoryExcludes.
++function forwardedInstructionPaths(text, realpathFn) {
++  const out = /* @__PURE__ */ new Set();
++  if (!text) return out;
++  const fsMod = process.getBuiltinModule?.("fs");
++  const pathMod = process.getBuiltinModule?.("path");
++  const resolveReal = realpathFn ?? ((p) => {
++    try {
++      return fsMod?.realpathSync?.native ? fsMod.realpathSync.native(p) : fsMod?.realpathSync?.(p) ?? null;
++    } catch {
++      return null;
++    }
++  });
++  for (const match of text.matchAll(/^Instructions from: (.+)$/gm)) {
++    const raw = match[1].trim();
++    if (!raw || (pathMod ? !pathMod.isAbsolute(raw) : !raw.startsWith("/"))) continue;
++    const after = text.slice(match.index + match[0].length);
++    if (!/^\r?\n[^\r\n]+/.test(after)) continue;
++    out.add(raw);
++    const real = resolveReal(raw);
++    if (real) out.add(real);
++  }
++  return out;
++}
++function instructionPathInSet(pathSet, filePath, realpathFn) {
++  if (!filePath || pathSet.size === 0) return false;
++  if (pathSet.has(filePath)) return true;
++  const fsMod = process.getBuiltinModule?.("fs");
++  const resolveReal = realpathFn ?? ((p) => {
++    try {
++      return fsMod?.realpathSync?.native ? fsMod.realpathSync.native(p) : fsMod?.realpathSync?.(p) ?? null;
++    } catch {
++      return null;
++    }
++  });
++  const real = resolveReal(filePath);
++  return !!real && pathSet.has(real);
++}
++function nearestWorkspaceAgentsFile(cwd) {
++  const fsMod = process.getBuiltinModule?.("fs");
++  const pathMod = process.getBuiltinModule?.("path");
++  if (!fsMod || !pathMod) return void 0;
++  let dir = cwd;
++  while (true) {
++    const cand = pathMod.join(dir, "AGENTS.md");
++    try {
++      const content = fsMod.readFileSync(cand, "utf8").trim();
++      if (content) return { path: cand, content };
++    } catch {
++    }
++    const parent = pathMod.dirname(dir);
++    if (parent === dir) return void 0;
++    dir = parent;
++  }
++}
++function resolveResumeVisible(resume, snapshotPath, systemPromptText, readSnapshots = readPromptSnapshots) {
++  const fallback = systemPromptText ? [systemPromptText] : [];
++  if (!resume) return fallback;
++  return readSnapshots(snapshotPath) ?? fallback;
++}
+ function planNativeMemoryExcludes(opts) {
+   if ((opts.platform ?? process.platform) === "win32") return [];
+   const visible = opts.visible.filter((text) => text.length > 0);
+@@ -9706,6 +9914,7 @@
+   const all = candidates(opts.cwd, opts.configDir);
+   const judged = /* @__PURE__ */ new Map();
+   const present = /* @__PURE__ */ new Set();
++  const latestPaths = forwardedInstructionPaths(visible[visible.length - 1] ?? "", io.realpath);
+   for (const candidate of all) {
+     if (judged.has(candidate.path)) continue;
+     const content = io.readFile(candidate.path);
+@@ -9721,7 +9930,8 @@
      }
      const real = io.realpath(candidate.path);
      const fileDirs = [.../* @__PURE__ */ new Set([dirname3(candidate.path), ...real ? [dirname3(real)] : []])];
 -    const covered = visible.every((shown) => shown.includes(text)) && !hasLiveImport(content, fileDirs, io);
-+    // PATCH(local): also treat a memory file as covered when OpenCode already
-+    // forwarded `Instructions from: <path>` in the system prompt, so a
-+    // mid-session edit does not drop the file from claudeMdExcludes and let
-+    // Claude Code CLI load a second, newer copy from disk alongside OpenCode's
-+    // frozen copy + `<system-update>` diffs.
-+    const forwardedHeaders = [.../* @__PURE__ */ new Set([candidate.path, ...real ? [real] : []])].map((p) => `Instructions from: ${p}`);
-+    const covered = visible.every((shown) => shown.includes(text) || forwardedHeaders.some((h) => `\n${shown}\n`.includes(`\n${h}\n`))) && !hasLiveImport(content, fileDirs, io);
++    const coveredByPath = instructionPathInSet(latestPaths, candidate.path, io.realpath);
++    const covered = (visible.every((shown) => shown.includes(text)) || coveredByPath) && !hasLiveImport(content, fileDirs, io);
      judged.set(candidate.path, covered ? { candidate, digest: digestOf(content) } : null);
    }
    const out = [];
-@@ -18058,7 +18110,7 @@
+@@ -15593,7 +15803,8 @@
+   }
+   const holds = transcriptHoldsEntry(
+     options.transcriptPath(checkpoint.claudeSessionId),
+-    checkpoint.messageUuid
++    checkpoint.messageUuid,
++    checkpoint.cliPath ?? options.cliPath
+   );
+   if (holds === null) return { kind: "replay", reason: "transcript-gone" };
+   if (!holds) return { kind: "replay", reason: "entry-gone" };
+@@ -15605,12 +15816,12 @@
+     kept: checkpoint.kept
+   };
+ }
+-function transcriptHoldsEntry(path16, uuid) {
++function transcriptHoldsEntry(path16, uuid, cliPath) {
+   let text;
+   try {
+     text = readFileSync14(path16, "utf8");
+   } catch {
+-    return null;
++    return remoteTranscriptHoldsEntry(path16, uuid, cliPath);
+   }
+   return text.includes(`"uuid":"${uuid}"`);
+ }
+@@ -18058,7 +18269,7 @@
    if (process2.cliPath && process2.cliPath !== opts.cliPath) return { refused: "another-claude-binary" };
    const model = argValue(process2.cliArgs, "--model");
    if (!model) return { refused: "conversation-model-unknown" };
 -  if (!existsSync6(join23(opts.transcriptDir, `${claudeSessionId}.jsonl`))) {
-+  if (!transcriptExistsAt(`${opts.transcriptDir}/${claudeSessionId}.jsonl`, opts.cliPath)) {
++  if (!transcriptExistsAt(join23(opts.transcriptDir, `${claudeSessionId}.jsonl`), opts.cliPath)) {
      return { refused: "transcript-gone" };
    }
    if (!await opts.cliSupportsFork()) return { refused: "cli-too-old" };
-@@ -18271,6 +18323,19 @@
+@@ -18271,6 +18482,16 @@
  
  The forwarded opencode catalog may mention execute, but this session does not expose an execute proxy. Do not invent an execute tool or claim a catalog call ran. For MCP servers available directly in Claude Code, discover their actual MCP tools with ToolSearch instead. If no matching tool exists, report that limitation; a shell/CLI call is not a test of MCP.`;
  }
-+// PATCH(local): sibling of SUBAGENT_DISPATCH_HINT/QUESTION_PROXY_HINT for the
-+// `todowrite` registry tool forwarded through proxyOpencodeTools. Without it
-+// the model does not know a plan tool exists (proxy tools land in the CLI's
-+// deferred ToolSearch list) and keeps the plan as prose, so the opencode UI
-+// shows no plan widget at all.
++// PATCH(local): 03 todo hint v1 — sibling of SUBAGENT_DISPATCH_HINT for
++// `mcp__opencode_proxy__todowrite` so the model renders opencode's plan widget.
 +var TODO_PROXY_HINT = `## Task plans
 +
 +The task plan in this environment goes through exactly one tool: \`mcp__opencode_proxy__todowrite\`.
@@ -235,18 +446,15 @@
  var CLAUDE_CLI_CONTEXT_NOTE = `## Runtime environment: Claude Code CLI
  
  You are running via the Claude Code CLI (not a direct API call). This affects context management:
-@@ -18357,9 +18422,16 @@
+@@ -18357,24 +18578,40 @@
  ${options.compressionSummary.trim()}`
      );
    }
 -  parts.push(
 -    options.compressEnabled ? CLAUDE_CLI_COMPRESS_NOTE : options.opencodeCompressEnabled ? CLAUDE_CLI_OPENCODE_COMPRESS_NOTE : CLAUDE_CLI_CONTEXT_NOTE
 -  );
-+  // PATCH(local): skip the DCP/compress/distill disclaimer when neither
-+  // compress mode is enabled nor OpenCode's system prompt mentions those
-+  // tools — otherwise Claude sees baffling warnings about tools that do not
-+  // exist in this environment.
-+  const hasDcpPrompt = extraSystemContent.some((s) => /\b(compress|distill|DCP)\b/.test(s));
++  // PATCH(local): 10 dcp note v2 — omit compress/distill/DCP disclaimer unless relevant.
++  const hasDcpPrompt = extraSystemContent.some((s) => /\b(compress|distill|DCP)\b/i.test(s));
 +  if (options.compressEnabled || options.opencodeCompressEnabled || hasDcpPrompt) {
 +    parts.push(
 +      options.compressEnabled ? CLAUDE_CLI_COMPRESS_NOTE : options.opencodeCompressEnabled ? CLAUDE_CLI_OPENCODE_COMPRESS_NOTE : CLAUDE_CLI_CONTEXT_NOTE
@@ -255,36 +463,42 @@
    for (const s of extraSystemContent) {
      if (s.trim()) parts.push(s.trim());
    }
-@@ -18367,8 +18439,18 @@
-   const globalAgents = readPromptFileIfPresent(join24(configRoot, "opencode", "AGENTS.md"));
-   const workspaceAgents = nearestWorkspaceAgentsPrompt(cwd);
+   const configRoot = process.env.XDG_CONFIG_HOME ?? join24(homedir19(), ".config");
+-  const globalAgents = readPromptFileIfPresent(join24(configRoot, "opencode", "AGENTS.md"));
+-  const workspaceAgents = nearestWorkspaceAgentsPrompt(cwd);
++  const globalAgentsPath = join24(configRoot, "opencode", "AGENTS.md");
++  const globalAgents = readPromptFileIfPresent(globalAgentsPath);
++  const workspaceEntry = nearestWorkspaceAgentsFile(cwd);
++  const workspaceAgentsPath = workspaceEntry?.path;
++  const workspaceAgents = workspaceEntry?.content ?? nearestWorkspaceAgentsPrompt(cwd);
    const forwarded = extraSystemContent.join("\n\n");
 -  const pushGlobal = !!globalAgents && !forwarded.includes(globalAgents);
 -  const pushWorkspace = !!workspaceAgents && workspaceAgents !== globalAgents && !forwarded.includes(workspaceAgents);
-+  // PATCH(local): OpenCode forwards AGENTS.md under `Instructions from: <path>`
-+  // (frozen at session start for prompt caching) and delivers later edits via
-+  // `<system-update>` diffs in user turns. Comparing the live file on disk with
-+  // `!forwarded.includes(globalAgents)` triggers after any mid-session edit and
-+  // appends a second, newer copy alongside OpenCode's frozen copy (plus
-+  // AGENTS_MAINTENANCE_HINT), leaving Claude with two conflicting versions.
-+  // When OpenCode already forwarded instruction files, trust OpenCode as the
-+  // single source of truth; keep the disk fallback only when none were
-+  // forwarded (interactive TUI or stripped system prompt).
-+  const hasForwardedInstructions = /^Instructions from: /m.test(forwarded);
-+  const pushGlobal = !!globalAgents && !hasForwardedInstructions && !forwarded.includes(globalAgents);
-+  const pushWorkspace = !!workspaceAgents && workspaceAgents !== globalAgents && !hasForwardedInstructions && !forwarded.includes(workspaceAgents);
++  // Deduplicate by forwarded file path (+ realpath) so mid-session edits never
++  // append a conflicting disk copy alongside OpenCode's frozen snapshot + diffs.
++  const forwardedPaths = forwardedInstructionPaths(forwarded);
++  const pushGlobal = !!globalAgents && !forwarded.includes(globalAgents) && !instructionPathInSet(forwardedPaths, globalAgentsPath);
++  const pushWorkspace = !!workspaceAgents && workspaceAgents !== globalAgents && !forwarded.includes(workspaceAgents) && !instructionPathInSet(forwardedPaths, workspaceAgentsPath);
    if (pushGlobal) parts.push(globalAgents);
    if (pushWorkspace) parts.push(workspaceAgents);
    if (pushGlobal || pushWorkspace) parts.push(AGENTS_MAINTENANCE_HINT);
-@@ -18615,6 +18697,29 @@
++  const pushedPaths = /* @__PURE__ */ new Set([
++    ...pushGlobal ? [globalAgentsPath] : [],
++    ...pushWorkspace && workspaceAgentsPath ? [workspaceAgentsPath] : []
++  ]);
+   for (const instruction of options.userInstructions ?? []) {
+     const authored = instruction.content.trim();
+     if (authored === globalAgents || authored === workspaceAgents) continue;
++    const instrPaths = forwardedInstructionPaths(instruction.text);
++    if ([...instrPaths].some((p) => instructionPathInSet(pushedPaths, p))) continue;
+     parts.push(instruction.text);
+   }
+   if (includeMultiStepHint) parts.push(MULTI_STEP_TASK_HINT);
+@@ -18615,6 +18852,25 @@
            text: JSON.stringify(output.value)
          };
        }
-+      // PATCH(local): failure outputs used to fall through to the
-+      // JSON.stringify fallback below, so a failed proxy tool reached the CLI
-+      // as the literal string {"type":"error-text","value":"..."} with
-+      // isError unset. The model then had to parse the envelope by hand and,
-+      // worse, saw the call as successful.
++      // PATCH(local): 04 proxy errors v1 — map failure outputs to MCP error kind.
 +      if (output.type === "error-text") {
 +        return {
 +          kind: "error",
@@ -306,19 +520,47 @@
        if (output.type === "content" && Array.isArray(output.value)) {
          const text = output.value.filter((v) => v?.type === "text" && typeof v.text === "string").map((v) => v.text).join("\n");
          return {
-@@ -19600,7 +19705,10 @@
+@@ -19600,7 +19856,8 @@
  function resolveStartWatchdogMs() {
    const env = process.env.CLAUDE_CODE_START_WATCHDOG_MS;
    const parsed = env ? Number.parseInt(env, 10) : NaN;
 -  return Number.isFinite(parsed) && parsed > 0 ? parsed : 9e4;
-+  // PATCH(local): upstream default is 9e4 (90s). A slow first token after a
-+  // tool result (API retries, long context) tripped the watchdog, and the
-+  // respawn re-ran the same slow request.
++  // PATCH(local): 02 watchdog v2 — post-init default 240s for slow first tokens.
 +  return Number.isFinite(parsed) && parsed > 0 ? parsed : 24e4;
  }
  function unassigned() {
    return void 0;
-@@ -23936,7 +24044,8 @@
+@@ -20280,7 +20537,12 @@
+ }
+ var START_WATCHDOG_INIT_MARGIN_MS = 3e4;
+ function startWatchdogDelayMs(configuredMs, beforeInit, mcpTimeoutMs = effectiveSpawnMcpTimeoutMs()) {
+-  return beforeInit ? Math.max(configuredMs, mcpTimeoutMs + START_WATCHDOG_INIT_MARGIN_MS) : configuredMs;
++  // PATCH(local): 02 watchdog v2 — keep pre-init wait at 90s unless a valid positive env override is set.
++  const rawEnv = process.env.CLAUDE_CODE_START_WATCHDOG_MS;
++  const parsedEnv = rawEnv ? Number.parseInt(rawEnv, 10) : NaN;
++  const envOverride = Number.isFinite(parsedEnv) && parsedEnv > 0;
++  const preInitBase = envOverride ? configuredMs : Math.min(configuredMs, 9e4);
++  return beforeInit ? Math.max(preInitBase, mcpTimeoutMs + START_WATCHDOG_INIT_MARGIN_MS) : configuredMs;
+ }
+ function armStartWatchdog(state, extraMs = 0) {
+   clearStartWatchdog(state);
+@@ -23193,6 +23455,7 @@
+           change: { checkpoint: found.checkpoint },
+           enabled: true,
+           interactive: useInteractive,
++          cliPath,
+           cliVersion: () => Promise.race([detectCliVersion(cliPath), turnAbort.whenAborted.then(() => null)]),
+           transcriptPath: (id) => join26(spawnTranscriptDir, `${id}.jsonl`)
+         });
+@@ -23300,6 +23563,7 @@
+           change: conversationChange,
+           enabled: this.config.forkOnRewind !== false,
+           interactive: useInteractive,
++          cliPath,
+           cliVersion: () => Promise.race([detectCliVersion(cliPath), turnAbort.whenAborted.then(() => null)]),
+           transcriptPath: (id) => join26(spawnTranscriptDir, `${id}.jsonl`)
+         });
+@@ -23936,7 +24200,8 @@
                        wiring.backgroundReports
                      )
                    ] : [],
@@ -328,7 +570,7 @@
                  ],
                  {
                    compressEnabled: wiring.pluginCompressEnabled,
-@@ -24075,6 +24184,7 @@
+@@ -24075,6 +24340,7 @@
                    ...taskProxyEnabled ? [subagentDispatchHint(everySubagentInBackground)] : [],
                    ...backgroundSubagentsSupported ? [backgroundSubagentHint(hostDialect, everySubagentInBackground, backgroundReports)] : [],
                    ...questionProxyActive ? [QUESTION_PROXY_HINT] : [],
@@ -336,3 +578,18 @@
                    ...self.config.hostApi === "v2" && options.tools?.some((t) => t.name === "execute") ? [codeModeProxyHint(opencodeToolDefs.some((t) => t.name === "execute"))] : []
                  ],
                  {
+@@ -24090,9 +24356,11 @@
+               if (!state.activeProcess && cliSupportsClaudeMdExcludes(cliVersion)) {
+                 const memoryConfigDir = resolveConfigDir(self.skillBridgeSpawn(failover).configDir);
+                 const resume = plannedResume(sk, forkFromClaudeSessionId);
+-                const visible = resume ? readPromptSnapshots(
+-                  join26(memoryConfigDir, "projects", encodeCwd(cwd), `${resume.claudeSessionId}.jsonl`)
+-                ) ?? [] : systemPromptText ? [systemPromptText] : [];
++                const visible = resolveResumeVisible(
++                  resume,
++                  resume ? join26(memoryConfigDir, "projects", encodeCwd(cwd), `${resume.claudeSessionId}.jsonl`) : void 0,
++                  systemPromptText
++                );
+                 nativeMemoryExcludes = planNativeMemoryExcludes({
+                   cwd,
+                   configDir: memoryConfigDir,

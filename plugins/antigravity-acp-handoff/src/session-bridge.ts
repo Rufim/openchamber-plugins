@@ -35,7 +35,12 @@ import {
   isSyntheticRestartAfterError,
   synthesizeTitleFromPrompt,
 } from "./history-sanitizer.js"
-import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "./mcp-relay.js"
+import {
+  McpRelayServer,
+  type McpCallToolResult,
+  type McpRelayOptions,
+  type McpToolDescriptor,
+} from "./mcp-relay.js"
 
 export type AcpMode = "auto" | "accept-edits" | "default" | "plan"
 
@@ -127,9 +132,8 @@ interface ActiveTurn {
   promptError?: Error
   /** Latest per-step context window usage from `usage_update` notifications. */
   lastContextUsed?: number
-  lastContextSize?: number
   /** Deduplication watermark for mid-turn user messages forwarded beside tool results. */
-  forwardedSteering?: { assistantIndex: number; count: number }
+  forwardedSteering?: { assistantIndex: number; sent: string[] }
 }
 
 interface BridgeSession {
@@ -142,7 +146,6 @@ interface BridgeSession {
   lastModelId?: string
   lastModeApplied?: AcpMode
   lastError: string | null
-  lastTitleSent?: string
   lastInstructionsSent?: string
   contextSnapshot?: SessionContextSnapshot
   activeTurn?: ActiveTurn
@@ -492,6 +495,7 @@ export class SessionBridgeManager {
   private disposed = false
   private activeProcs = new Set<AcpProcess>()
   private intentionallyDisposed = new WeakSet<AcpProcess>()
+  private appliedModelByProc = new WeakMap<AcpProcess, string>()
   private warmSpare?: WarmSpare
   private warmSpareLock?: Promise<void>
   /**
@@ -519,6 +523,8 @@ export class SessionBridgeManager {
       readonly idleProcessTimeoutMs?: number
       /** Minimum number of most-recent live `agy acp` procs to keep warm across idle sweeps (default 1). */
       readonly minKeptIdleProcesses?: number
+      /** Options forwarded to the local McpRelayServer (e.g. disabling netns proxy in tests). */
+      readonly mcpRelayOptions?: McpRelayOptions
     },
   ) {
     this.onStateChanged = onStateChanged
@@ -541,14 +547,17 @@ export class SessionBridgeManager {
     if (sharedCatalog && sharedCatalog.length > 0) {
       this.catalog = sharedCatalog
     }
-    this.mcpRelay = new McpRelayServer({
-      getTools: (sessionID) => {
-        const s = this.sessions.get(sessionID)
-        return s?.contextSnapshot?.mcpDescriptors ?? []
+    this.mcpRelay = new McpRelayServer(
+      {
+        getTools: (sessionID) => {
+          const s = this.sessions.get(sessionID)
+          return s?.contextSnapshot?.mcpDescriptors ?? []
+        },
+        callTool: (sessionID, toolName, args, signal) =>
+          this.handleIncomingMcpCall(sessionID, toolName, args, signal),
       },
-      callTool: (sessionID, toolName, args, signal) =>
-        this.handleIncomingMcpCall(sessionID, toolName, args, signal),
-    })
+      options?.mcpRelayOptions,
+    )
     getLiveBridgeMap().set(this.defaultCwd, this)
   }
 
@@ -883,8 +892,11 @@ export class SessionBridgeManager {
       const proc = this.createProcFn({
         cwd: targetCwd,
         dangerouslySkipPermissions: false,
-        onUpdate: (_sid, update) => {
-          if (holder.owner) this.handleAcpUpdate(holder.owner, update)
+        onUpdate: (sid, update) => {
+          const owner = holder.owner
+          if (!owner || owner.proc !== proc) return
+          if (owner.acpSessionId && sid && sid !== owner.acpSessionId) return
+          this.handleAcpUpdate(owner, update)
         },
         onPermissionRequest: (params) =>
           holder.owner
@@ -1087,24 +1099,9 @@ export class SessionBridgeManager {
   }
 
   async setCodeMode(sessionID: string, _codeModeEnabled: boolean): Promise<SessionPublicState> {
-    const s = this.getOrCreateSession(sessionID)
-    // This fork is MCP-only: the dev agent has no built-in Antigravity
-    // tools, so Pure ACP would leave it with nothing to execute. Always keep
-    // the OpenCode MCP server attached.
-    const codeModeEnabled = true
-    s.codeModeEnabled = codeModeEnabled
-    if (s.contextSnapshot) {
-      const { mcpDescriptors, mcpSafeToOriginal } = codeModeEnabled
-        ? buildDescriptors(s.contextSnapshot.tools, true, s.contextSnapshot.codeModeCatalog)
-        : { mcpDescriptors: [], mcpSafeToOriginal: new Map<string, string>() }
-      s.contextSnapshot = {
-        ...s.contextSnapshot,
-        mcpDescriptors,
-        mcpSafeToOriginal,
-      }
-    }
-    // Reset ACP session so agy re-fetches MCP tools/list cleanly on next turn
-    await this.resetSession(sessionID)
+    // MCP-only fork: OpenCode MCP server always stays attached without tearing
+    // down the active session.
+    this.getOrCreateSession(sessionID)
     return this.getState(sessionID)
   }
 
@@ -1157,6 +1154,7 @@ export class SessionBridgeManager {
         s.acpSessionId = undefined
         s.lastModelId = undefined
         s.lastModeApplied = undefined
+        s.lastInstructionsSent = undefined
         s.lastError = null
         s.pendingFreshHandoff = undefined
         s.settlingPrompt = undefined
@@ -1169,6 +1167,21 @@ export class SessionBridgeManager {
     }
     this.notifyChanged(sessionID)
     return this.getState(sessionID)
+  }
+
+  async forgetSession(sessionID: string): Promise<void> {
+    await this.resetSession(sessionID)
+    const cur = this.sessions.get(sessionID)
+    if (
+      cur &&
+      !cur.activeTurn &&
+      !cur.startLock &&
+      !cur.resetLock &&
+      (cur.foregroundCount ?? 0) === 0
+    ) {
+      this.untrackWarmedIdle(sessionID)
+      this.sessions.delete(sessionID)
+    }
   }
 
   async handleInterrupt(sessionID: string, reason = "Cancelled"): Promise<void> {
@@ -1440,7 +1453,11 @@ export class SessionBridgeManager {
         proc = this.createProcFn({
           cwd: s.cwd,
           dangerouslySkipPermissions: false,
-          onUpdate: (_sid, update) => this.handleAcpUpdate(s, update),
+          onUpdate: (sid, update) => {
+            if (s.proc !== proc) return
+            if (s.acpSessionId && sid && sid !== s.acpSessionId) return
+            this.handleAcpUpdate(s, update)
+          },
           onPermissionRequest: (params) => this.handlePermissionRequest(s, params),
           onExit: (code, signal, tail) => {
             this.handleProcExit(s, proc, code, signal, tail, disposedByBridge)
@@ -1782,7 +1799,8 @@ export class SessionBridgeManager {
         if (!entry.resolved) {
           entry.resolved = true
           turn.pendingMcpCalls.delete(toolCallId)
-          turn.dispatchedCallIds.delete(toolCallId)
+          // Keep toolCallId in dispatchedCallIds: OpenCode will still return its
+          // tool-result in the continuation doStream, which consumes it cleanly.
           resolve({
             content: [{ type: "text", text: "MCP tool call aborted by ACP host." }],
             isError: true,
@@ -1959,9 +1977,6 @@ export class SessionBridgeManager {
       if (typeof update.used === "number" && Number.isFinite(update.used) && update.used > 0) {
         turn.lastContextUsed = update.used
       }
-      if (typeof update.size === "number" && Number.isFinite(update.size) && update.size > 0) {
-        turn.lastContextSize = update.size
-      }
       return
     }
 
@@ -2095,6 +2110,11 @@ export class SessionBridgeManager {
       }
 
       const status = String(update.status ?? "")
+      const isTerminal =
+        status === "completed" ||
+        status === "failed" ||
+        status === "error" ||
+        status === "cancelled"
       if (kind === "tool_call" && !turn.activeNativeTools.has(callId)) {
         this.closeOpenBlocks(turn)
         turn.activeNativeTools.add(callId)
@@ -2124,13 +2144,12 @@ export class SessionBridgeManager {
           providerExecuted: true,
           providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
         })
-        return
+        if (!isTerminal) {
+          return
+        }
       }
 
-      if (
-        (status === "completed" || status === "failed" || status === "error" || status === "cancelled") &&
-        turn.activeNativeTools.has(callId)
-      ) {
+      if (isTerminal && turn.activeNativeTools.has(callId)) {
         turn.activeNativeTools.delete(callId)
         const displayName = `acp_${name}`
         const isError = status !== "completed"
@@ -2537,25 +2556,23 @@ export class SessionBridgeManager {
                 controller.enqueue(existingTurn.bufferedParts.shift()!)
               }
 
-              // Feed OpenCode's tool results back into the waiting HTTP MCP calls.
-              // Also extract any user steering messages (or mid-turn updates)
-              // that OpenCode appended after the tool result so Antigravity
-              // sees them immediately instead of dropping them.
+              // Feed OpenCode's matched tool results back into the waiting HTTP
+              // MCP calls. Leave unmatched dispatched calls intact so a later
+              // continuation batch can deliver their real results without
+              // synthesizing fake "no output" or aborting the active turn.
               const resolvedCalls: Array<{
                 pending: PendingMcpCall
                 res: { text: string; isError: boolean }
               }> = []
               for (const callId of [...existingTurn.dispatchedCallIds]) {
+                const res = matchedResults.get(callId)
+                if (!res) continue
                 existingTurn.dispatchedCallIds.delete(callId)
                 const pending = existingTurn.pendingMcpCalls.get(callId)
                 if (!pending) continue
                 existingTurn.pendingMcpCalls.delete(callId)
                 if (!pending.resolved) {
                   pending.resolved = true
-                  const res = matchedResults.get(callId) ?? {
-                    text: "Tool returned no output",
-                    isError: false,
-                  }
                   resolvedCalls.push({ pending, res })
                 }
               }
@@ -2563,15 +2580,15 @@ export class SessionBridgeManager {
               let steeringPrefix = ""
               if (resolvedCalls.length > 0) {
                 const trailing = extractTrailingUserMessages(options.prompt)
-                const alreadySent =
+                const prevSent =
                   existingTurn.forwardedSteering?.assistantIndex === trailing.assistantIndex
-                    ? existingTurn.forwardedSteering.count
-                    : 0
-                const fresh = trailing.messages.slice(alreadySent)
+                    ? existingTurn.forwardedSteering.sent
+                    : []
+                const fresh = trailing.messages.filter((m, idx) => prevSent[idx] !== m)
                 if (fresh.length > 0) {
                   existingTurn.forwardedSteering = {
                     assistantIndex: trailing.assistantIndex,
-                    count: trailing.messages.length,
+                    sent: [...trailing.messages],
                   }
                   steeringPrefix =
                     `<user_steering_message>\n` +
@@ -2781,7 +2798,8 @@ export class SessionBridgeManager {
 
         // Apply model + thinking level target
         const applyModelTarget = async (): Promise<void> => {
-          if (s.lastModelId !== target.acpModelId) {
+          const procModel = bridge.appliedModelByProc.get(proc)
+          if (freshSession || procModel !== target.acpModelId || s.lastModelId !== target.acpModelId) {
             let applied = false
             try {
               await proc.setModel(acpSessionId, target.acpModelId)
@@ -2799,6 +2817,7 @@ export class SessionBridgeManager {
               }
             }
             if (applied) {
+              bridge.appliedModelByProc.set(proc, target.acpModelId)
               s.lastModelId = target.acpModelId
             }
           }
@@ -2863,9 +2882,6 @@ export class SessionBridgeManager {
               ...basePromptBlocks,
             ]
           : basePromptBlocks
-        if (shouldSendInstructions) {
-          s.lastInstructionsSent = userInstructions
-        }
 
         const turn: ActiveTurn = {
           bufferedParts: [],
@@ -2924,13 +2940,19 @@ export class SessionBridgeManager {
                   const error = new Error(transientMsg)
                   turn.promptError = error
                   s.lastError = error.message
-                  bridge.finishControllerWithError(turn, error)
-                  if (s.activeTurn === turn) s.activeTurn = undefined
+                  const awaitingToolResult = !turn.controller && turn.dispatchedCallIds.size > 0
+                  if (!awaitingToolResult) {
+                    bridge.finishControllerWithError(turn, error)
+                    if (s.activeTurn === turn) s.activeTurn = undefined
+                  }
                   bridge.notifyChanged(sessionID)
                   return
                 }
                 turn.promptSettled = true
                 turn.promptResult = res
+                if (shouldSendInstructions) {
+                  s.lastInstructionsSent = userInstructions
+                }
                 s.lastError = null
                 if (turn.flushTimer) {
                   clearTimeout(turn.flushTimer)
@@ -3004,11 +3026,13 @@ export class SessionBridgeManager {
                 }
               }
               turn.pendingMcpCalls.clear()
-              turn.dispatchedCallIds.clear()
-
+              const awaitingToolResult = !turn.controller && turn.dispatchedCallIds.size > 0
               s.lastError = error.message
-              bridge.finishControllerWithError(turn, error)
-              if (s.activeTurn === turn) s.activeTurn = undefined
+              if (!awaitingToolResult) {
+                turn.dispatchedCallIds.clear()
+                bridge.finishControllerWithError(turn, error)
+                if (s.activeTurn === turn) s.activeTurn = undefined
+              }
               bridge.notifyChanged(sessionID)
             })
           }

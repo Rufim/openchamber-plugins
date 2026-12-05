@@ -188,16 +188,20 @@ export default Plugin.define({
                 return Effect.void
               }
               return Effect.promise(async () => {
-                if (evt.type === "session.deleted") {
-                  await bridge.resetSession(sid)
-                  return
+                try {
+                  if (evt.type === "session.deleted") {
+                    await bridge.forgetSession(sid)
+                    return
+                  }
+                  await bridge.handleInterrupt(
+                    sid,
+                    evt.type === "session.execution.interrupted"
+                      ? "Interrupted by user"
+                      : "Session execution failed",
+                  )
+                } catch {
+                  // Keep the event subscription alive on unexpected per-event failures.
                 }
-                await bridge.handleInterrupt(
-                  sid,
-                  evt.type === "session.execution.interrupted"
-                    ? "Interrupted by user"
-                    : "Session execution failed",
-                )
               })
             }),
             Effect.catch(() => Effect.void),

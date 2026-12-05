@@ -1,4 +1,169 @@
-"use strict";Object.defineProperties(exports,{__esModule:{value:!0},[Symbol.toStringTag]:{value:"Module"}});const t=require("solid-js/web"),i=require("solid-js"),G=require("@opencode/plugin/gui"),Ue=require("@opencode/plugin/rpc"),he={type:"object",properties:{sessionID:{type:"string"}},required:["sessionID"],additionalProperties:!1},N={type:"object",properties:{sessionID:{type:"string"},mode:{type:"string",enum:["auto","accept-edits","default","plan"]},codeModeEnabled:{type:"boolean"},starting:{type:"boolean"},acpSessionId:{anyOf:[{type:"string"},{type:"null"}]},connected:{type:"boolean"},busy:{type:"boolean"},modelCount:{type:"number"},relayedToolCount:{type:"number"},lastError:{anyOf:[{type:"string"},{type:"null"}]},cooldownUntil:{anyOf:[{type:"number"},{type:"null"}]}},required:["sessionID","mode","codeModeEnabled","starting","acpSessionId","connected","busy","modelCount","relayedToolCount","lastError","cooldownUntil"],additionalProperties:!1},Be=Ue.Rpc.define({id:"antigravity-acp",methods:{getState:{input:he,output:N},setMode:{input:{type:"object",properties:{sessionID:{type:"string"},mode:{type:"string",enum:["auto","accept-edits","default","plan"]}},required:["sessionID","mode"],additionalProperties:!1},output:N},setCodeMode:{input:{type:"object",properties:{sessionID:{type:"string"},codeModeEnabled:{type:"boolean"}},required:["sessionID","codeModeEnabled"],additionalProperties:!1},output:N},resetSession:{input:he,output:N},warmSession:{input:{type:"object",properties:{sessionID:{type:"string"}},additionalProperties:!1},output:N},reloadModels:{input:{type:"object",properties:{},additionalProperties:!1},output:{type:"object",properties:{modelCount:{type:"number"}},required:["modelCount"],additionalProperties:!1}}},events:{}});var Le=t.template("<div class=agy-pop><div class=agy-status><div class=agy-status-main><span class=agy-dot aria-hidden=true></span><span class=agy-status-text></span></div><div class=agy-meta-chips><span class=agy-chip></span></div></div><div class=agy-sec><div class=agy-sec-head><span class=agy-sec-title>Approval mode</span></div><div role=group class=agy-mode-grid></div><p class=agy-hint></p></div><div class=agy-sec><div class=agy-sec-head><span class=agy-sec-title>ACP mode</span><span class=agy-sec-badge></span></div><div role=group class=agy-bridge-seg><button type=button class=agy-bridge-btn><span>Pure ACP</span></button><button type=button class=agy-bridge-btn><span>+ Code Mode</span></button></div><p class=agy-hint></p></div><div class=agy-actions>"),He=t.template("<div role=alert class=agy-alert><span class=agy-alert-icon aria-hidden=true></span><span class=agy-alert-body>"),Ge=t.template("<span class=agy-check-icon aria-hidden=true>"),Ne=t.template("<button type=button class=agy-seg-btn><span>");const Je="antigravity-acp",xe=1e4,J={auto:"Auto","accept-edits":"Accept edits",default:"Ask",plan:"Plan"},re=[{id:"auto",label:"Auto",detail:"Approves edits and shell commands automatically."},{id:"accept-edits",label:"Accept edits",detail:"Approves file edits; prompts before shell commands."},{id:"default",label:"Ask",detail:"Prompts before file edits and shell commands."},{id:"plan",label:"Plan",detail:"Creates a plan before executing changes."}];function ne(n){if(n instanceof Error)return n.message;if(typeof n=="string")return n;try{const y=JSON.stringify(n);return y===void 0?String(n):y}catch{return String(n)}}const Ke=`
+"use strict";
+const web = require("solid-js/web");
+const solidJs = require("solid-js");
+require("solid-js/store");
+const Registry = {
+  /**
+   * Creates a registry token.
+   *
+   * @param id - The registry's id; start it with your plugin's id.
+   */
+  define: (id) => ({ kind: "registry", id })
+};
+const Command = Registry.define("command");
+const ComposerPill = Registry.define("composer-pill");
+const Style = Registry.define("style");
+solidJs.createContext();
+solidJs.createContext();
+solidJs.createContext();
+solidJs.createContext();
+function define$1(plugin) {
+  return plugin;
+}
+function define(definition) {
+  const reserved = Object.values(definition.methods).flatMap((method) => Object.keys(method.errors ?? {})).find((name) => name.startsWith("rpc."));
+  if (reserved)
+    throw new Error(`RPC error names starting with "rpc." are reserved: ${reserved}`);
+  return definition;
+}
+const sessionIdSchema = {
+  type: "object",
+  properties: {
+    sessionID: { type: "string" }
+  },
+  required: ["sessionID"],
+  additionalProperties: false
+};
+const stateSchema = {
+  type: "object",
+  properties: {
+    sessionID: { type: "string" },
+    mode: { type: "string", enum: ["auto", "accept-edits", "default", "plan"] },
+    codeModeEnabled: { type: "boolean" },
+    starting: { type: "boolean" },
+    acpSessionId: { anyOf: [{ type: "string" }, { type: "null" }] },
+    connected: { type: "boolean" },
+    busy: { type: "boolean" },
+    modelCount: { type: "number" },
+    relayedToolCount: { type: "number" },
+    lastError: { anyOf: [{ type: "string" }, { type: "null" }] },
+    cooldownUntil: { anyOf: [{ type: "number" }, { type: "null" }] }
+  },
+  required: [
+    "sessionID",
+    "mode",
+    "codeModeEnabled",
+    "starting",
+    "acpSessionId",
+    "connected",
+    "busy",
+    "modelCount",
+    "relayedToolCount",
+    "lastError",
+    "cooldownUntil"
+  ],
+  additionalProperties: false
+};
+const AcpRpc = define({
+  id: "antigravity-acp",
+  methods: {
+    getState: {
+      input: sessionIdSchema,
+      output: stateSchema
+    },
+    setMode: {
+      input: {
+        type: "object",
+        properties: {
+          sessionID: { type: "string" },
+          mode: { type: "string", enum: ["auto", "accept-edits", "default", "plan"] }
+        },
+        required: ["sessionID", "mode"],
+        additionalProperties: false
+      },
+      output: stateSchema
+    },
+    setCodeMode: {
+      input: {
+        type: "object",
+        properties: {
+          sessionID: { type: "string" },
+          codeModeEnabled: { type: "boolean" }
+        },
+        required: ["sessionID", "codeModeEnabled"],
+        additionalProperties: false
+      },
+      output: stateSchema
+    },
+    resetSession: {
+      input: sessionIdSchema,
+      output: stateSchema
+    },
+    warmSession: {
+      input: {
+        type: "object",
+        properties: {
+          sessionID: { type: "string" }
+        },
+        additionalProperties: false
+      },
+      output: stateSchema
+    },
+    reloadModels: {
+      input: {
+        type: "object",
+        properties: {},
+        additionalProperties: false
+      },
+      output: {
+        type: "object",
+        properties: {
+          modelCount: { type: "number" }
+        },
+        required: ["modelCount"],
+        additionalProperties: false
+      }
+    }
+  },
+  events: {}
+});
+var _tmpl$ = /* @__PURE__ */ web.template(`<div class=agy-pop><div class=agy-status><div class=agy-status-main><span class=agy-dot aria-hidden=true></span><span class=agy-status-text></span></div><div class=agy-meta-chips><span class=agy-chip></span></div></div><div class=agy-sec><div class=agy-sec-head><span class=agy-sec-title>Approval mode</span></div><div role=group class=agy-mode-grid></div><p class=agy-hint></p></div><div class=agy-sec><div class=agy-sec-head><span class=agy-sec-title>ACP mode</span><span class=agy-sec-badge></span></div><p class=agy-hint>MCP-only mode: attaches the OpenCode MCP relay server with host tools and Code Mode.</p></div><div class=agy-actions>`), _tmpl$2 = /* @__PURE__ */ web.template(`<div role=alert class=agy-alert><span class=agy-alert-icon aria-hidden=true></span><span class=agy-alert-body>`), _tmpl$3 = /* @__PURE__ */ web.template(`<span class=agy-check-icon aria-hidden=true>`), _tmpl$4 = /* @__PURE__ */ web.template(`<button type=button class=agy-seg-btn><span>`);
+const ACP_PROVIDER_ID = "antigravity-acp";
+const ERROR_BACKOFF_MS = 1e4;
+const MODE_LABELS = {
+  auto: "Auto",
+  "accept-edits": "Accept edits",
+  default: "Ask",
+  plan: "Plan"
+};
+const MODE_OPTIONS = [{
+  id: "auto",
+  label: "Auto",
+  detail: "Approves edits and shell commands automatically."
+}, {
+  id: "accept-edits",
+  label: "Accept edits",
+  detail: "Approves file edits; prompts before shell commands."
+}, {
+  id: "default",
+  label: "Ask",
+  detail: "Prompts before file edits and shell commands."
+}, {
+  id: "plan",
+  label: "Plan",
+  detail: "Creates a plan before executing changes."
+}];
+function fmtErr(e) {
+  if (e instanceof Error) return e.message;
+  if (typeof e === "string") return e;
+  try {
+    const s = JSON.stringify(e);
+    return s === void 0 ? String(e) : s;
+  } catch {
+    return String(e);
+  }
+}
+const css = `
 .agy-pop {
   display: flex;
   flex-direction: column;
@@ -189,54 +354,6 @@
   cursor: default;
 }
 
-.agy-bridge-seg {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 3px;
-  padding: 3px;
-  border-radius: 7px;
-  background: var(--v2-background-bg-base, #161616);
-  border: 0.5px solid var(--v2-border-border-muted, rgba(255, 255, 255, 0.08));
-}
-
-.agy-bridge-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  min-block-size: 28px;
-  padding: 4px 8px;
-  border: 0;
-  border-radius: 5px;
-  background: transparent;
-  color: var(--v2-text-text-muted, #aeaeae);
-  font-family: inherit;
-  font-size: 12.5px;
-  font-weight: 500;
-  line-height: 16px;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background-color 100ms ease, color 100ms ease;
-}
-.agy-bridge-btn:hover:not(:disabled, [aria-pressed="true"]) {
-  background: var(--v2-overlay-simple-overlay-hover, rgba(255, 255, 255, 0.06));
-  color: var(--v2-text-text-base, #fafafa);
-}
-.agy-bridge-btn[aria-pressed="true"] {
-  background: var(--v2-background-bg-layer-02, #2e2e2e);
-  color: var(--v2-text-text-base, #fafafa);
-  box-shadow: var(--v2-elevation-elements, inset 0 0 0 0.5px rgba(255, 255, 255, 0.14));
-  font-weight: 540;
-}
-.agy-bridge-btn:focus-visible {
-  outline: 2px solid var(--v2-border-border-focus, #3b82f6);
-  outline-offset: 1px;
-}
-.agy-bridge-btn:disabled {
-  opacity: 0.6;
-  cursor: default;
-}
-
 .agy-hint {
   margin: 0;
   font-size: 11.5px;
@@ -257,4 +374,474 @@
   min-width: 0;
   justify-content: center;
 }
-`,Ve=G.Plugin.define({setup(n){n.add(G.Style,Ke);const y=()=>n.client.rpc(Be),X=new Map,K=new Set,z=new Set,j=new Map,S=new Set,R=new Map,q=new Map,V=new Map,Q=new Map,O=new Map,T=e=>{const r=(V.get(e)??0)+1;return V.set(e,r),r},M=e=>{let r=X.get(e);return r||(r=i.createSignal(void 0),X.set(e,r)),r},k=e=>({...e?{location:{directory:e}}:{},signal:n.signal}),F=(e,r,s)=>{if(s!==void 0){const b=Q.get(e)??0;if(s<b)return;Q.set(e,s)}else Q.set(e,V.get(e)??0);const[c,u]=M(e),d=i.untrack(c);K.add(e),j.delete(e),u(r),d?.starting&&!r.starting&&!r.connected&&S.delete(e),r.starting||q.delete(e),r.starting&&!n.signal.aborted&&i.untrack(()=>Y(e,void 0))},U=(e,r,s=!1)=>{if(!e||n.signal.aborted)return Promise.resolve();if(!s){if(K.has(e)||z.has(e))return Promise.resolve();const d=j.get(e);if(d!==void 0&&Date.now()-d<xe)return Promise.resolve()}const c=T(e);z.add(e);const u=y().getState({sessionID:e},k(r)).then(d=>{n.signal.aborted||F(e,d,c)}).catch(()=>{j.set(e,Date.now())}).finally(()=>{z.delete(e)});return O.set(e,u),u.finally(()=>{O.get(e)===u&&O.delete(e)}),u},we=(e,r)=>{if(!e||K.has(e)||z.has(e))return;const s=j.get(e);s!==void 0&&Date.now()-s<xe||queueMicrotask(()=>{i.untrack(()=>U(e,r,!1))})},Ce=(e,r)=>{if(!e||n.signal.aborted)return;if(S.has(e)){const c=i.untrack(()=>M(e)[0]());if(c?.connected||c?.starting)return;S.delete(e)}S.add(e);const s=T(e);y().warmSession({sessionID:e},k(r)).then(c=>{n.signal.aborted||(!c.starting&&!c.connected&&S.delete(e),F(e,c,s))}).catch(()=>{S.delete(e)})},Y=(e,r)=>{if(!e||n.signal.aborted||R.has(e))return;const s=q.get(e)??0;q.set(e,s+1);const c=Math.min(1500*Math.pow(2,s),12e3);R.set(e,setTimeout(()=>{if(R.delete(e),n.signal.aborted)return;if(!i.untrack(()=>M(e)[0]())?.starting){q.delete(e);return}const d=()=>U(e,r,!0),b=O.get(e);(b?b.then(d,d):d()).finally(()=>{if(n.signal.aborted)return;i.untrack(()=>M(e)[0]())?.starting&&i.untrack(()=>Y(e,r))})},c))};function Se(e){const r=i.createUniqueId(),[s,c]=i.createSignal(null),[u,d]=i.createSignal(!1),[b,B]=i.createSignal(!1),[x,f]=i.createSignal(null),[ke,ie]=i.createSignal(Date.now()),L=()=>e.session.id,W=()=>e.session.directory,w=()=>M(L())[0]();i.createEffect(()=>{const a=L(),o=W();i.untrack(()=>U(a,o,!0))}),i.createEffect(()=>{const a=w()?.cooldownUntil;if(!a||a<=Date.now())return;ie(Date.now());const o=setInterval(()=>{const g=Date.now();ie(g),g>=a&&clearInterval(o)},1e3);i.onCleanup(()=>clearInterval(o))});const Z=()=>w()?.mode??"auto",$=()=>w()?.codeModeEnabled??!1,Ae=()=>re.find(a=>a.id===Z())??re[0],I=()=>{const a=w()?.cooldownUntil;if(!a)return 0;const o=a-ke();return o>0?Math.ceil(o/1e3):0},Pe=()=>{const a=w();return a?.busy||a?.starting?"busy":I()>0?"cooldown":a?.lastError?"error":a?.connected?"connected":"idle"},Me=()=>{const a=w();if(a?.busy)return"Running";if(a?.starting)return"Starting...";const o=I();return o>0?`Cooldown · ${o}s`:a?.lastError?"Error":a?.connected?"Connected":"Standby"},$e=()=>{const a=x();if(a)return{tone:"danger",text:a};const o=I(),g=w();if(o>0)return{tone:"warning",text:`Circuit breaker paused requests for ${o}s after upstream API error${g?.lastError?`: ${g.lastError}`:"."}`};if(g?.lastError)return{tone:"danger",text:g.lastError}},se=()=>{const a=w();return a&&a.codeModeEnabled?a.relayedToolCount>0?`Code Mode (${a.relayedToolCount})`:"Code Mode":"Pure ACP"},Ee=async a=>{if(s()!==null||Z()===a)return;const o=L(),g=W();f(null),c(a);const E=T(o);try{const C=await y().setMode({sessionID:o,mode:a},k(g));F(o,C,E)}catch(C){f(ne(C))}finally{c(null)}},de=async a=>{if(u()||$()===a)return;const o=L(),g=W();f(null),d(!0);const E=T(o);try{const C=await y().setCodeMode({sessionID:o,codeModeEnabled:a},k(g));F(o,C,E),n.toast.show({title:"ACP mode updated",description:a?"Code Mode MCP attached (single 'oc' server, switching reconnects with a plain-text handoff of conversation context)":"Pure ACP — 100% native agy acp, zero bridged MCPs (switching reconnects with a plain-text handoff of conversation context)",variant:"success"})}catch(C){f(ne(C))}finally{d(!1)}},_e=async()=>{if(b())return;const a=L(),o=W();f(null),B(!0);try{const g=await y().reloadModels({},k(o));U(a,o,!0),n.toast.show({title:"Antigravity models refreshed",description:`${g.modelCount} models available`,variant:"success"})}catch(g){f(ne(g))}finally{B(!1)}},le=`${r}-mode`,ce=`${r}-mode-hint`,ge=`${r}-bridge`,D=`${r}-bridge-hint`;return(()=>{var a=Le(),o=a.firstChild,g=o.firstChild,E=g.firstChild,C=E.nextSibling,ze=g.nextSibling,je=ze.firstChild,ee=o.nextSibling,ue=ee.firstChild,Re=ue.firstChild,te=ue.nextSibling,pe=te.nextSibling,be=ee.nextSibling,fe=be.firstChild,ve=fe.firstChild,qe=ve.nextSibling,ae=fe.nextSibling,A=ae.firstChild,Oe=A.firstChild,_=A.nextSibling,Te=_.firstChild,ye=ae.nextSibling,Fe=be.nextSibling;return t.insert(C,Me),t.insert(je,se),t.insert(a,t.createComponent(i.Show,{get when(){return $e()},children:l=>(()=>{var m=He(),P=m.firstChild,v=P.nextSibling;return t.insert(P,t.createComponent(n.ui.Icon,{get name(){return l().tone==="warning"?"warning":"circle-exclamation"},size:"small"})),t.insert(v,()=>l().text),t.effect(h=>{var p=l().tone,H=l().text;return p!==h.e&&t.setAttribute(m,"data-tone",h.e=p),H!==h.t&&t.setAttribute(m,"title",h.t=H),h},{e:void 0,t:void 0}),m})()}),ee),t.setAttribute(Re,"id",le),t.setAttribute(te,"aria-labelledby",le),t.insert(te,t.createComponent(i.For,{each:re,children:l=>{const m=()=>Z()===l.id,P=()=>s()===l.id;return(()=>{var v=Ne(),h=v.firstChild;return v.$$click=()=>{Ee(l.id)},t.setAttribute(v,"aria-describedby",ce),t.insert(h,()=>l.label),t.insert(v,t.createComponent(i.Show,{get when(){return!P()},get fallback(){return t.createComponent(n.ui.Loader,{size:"small"})},get children(){return t.createComponent(i.Show,{get when(){return m()},get children(){var p=Ge();return t.insert(p,t.createComponent(n.ui.Icon,{name:"check-small",size:"small"})),p}})}}),null),t.effect(p=>{var H=m(),me=s()!==null;return H!==p.e&&t.setAttribute(v,"aria-pressed",p.e=H),me!==p.t&&(v.disabled=p.t=me),p},{e:void 0,t:void 0}),v})()}})),t.setAttribute(pe,"id",ce),t.insert(pe,()=>Ae().detail),t.setAttribute(ve,"id",ge),t.insert(qe,se),t.setAttribute(ae,"aria-labelledby",ge),A.$$click=()=>{de(!1)},t.setAttribute(A,"aria-describedby",D),t.insert(A,t.createComponent(i.Show,{get when(){return t.memo(()=>!!u())()&&$()},get children(){return t.createComponent(n.ui.Loader,{size:"small"})}}),Oe),_.$$click=()=>{de(!0)},t.setAttribute(_,"aria-describedby",D),t.insert(_,t.createComponent(i.Show,{get when(){return t.memo(()=>!!u())()&&!$()},get children(){return t.createComponent(n.ui.Loader,{size:"small"})}}),Te),t.setAttribute(ye,"id",D),t.insert(ye,()=>$()?"Attaches only the single 'oc' Code Mode MCP server (zero prompt injection; switching reconnects with a plain-text handoff of conversation context).":"Pure ACP default: mcpServers [], zero bridged MCPs, 100% native agy acp (switching reconnects with a plain-text handoff of conversation context)."),t.insert(Fe,t.createComponent(n.ui.Button,{size:"small",variant:"neutral",icon:"refresh",get busy(){return b()},class:"agy-action-btn",onClick:()=>{_e()},get children(){return`Models (${w()?.modelCount??9})`}})),t.effect(l=>{var m=Pe(),P=!$(),v=u(),h=$(),p=u();return m!==l.e&&t.setAttribute(E,"data-state",l.e=m),P!==l.t&&t.setAttribute(A,"aria-pressed",l.t=P),v!==l.a&&(A.disabled=l.a=v),h!==l.o&&t.setAttribute(_,"aria-pressed",l.o=h),p!==l.i&&(_.disabled=l.i=p),l},{e:void 0,t:void 0,a:void 0,o:void 0,i:void 0}),a})()}n.add(G.ComposerPill,{id:"controls",order:-10,show(e){if(e.screen.composer.model()?.providerID!==Je)return;const s=e.session.id,c=e.session.directory,[u]=i.untrack(()=>M(s));we(s,c),i.untrack(()=>Ce(s,c));const d=u(),b=d?.mode??"auto",B=!!(d?.cooldownUntil&&d.cooldownUntil>Date.now());d?.starting&&i.untrack(()=>Y(s,c));let x=`ACP · ${J[b]}`,f;return d?.busy?(x=`ACP · ${J[b]} · Running`,f="success"):d?.starting?x=`ACP · ${J[b]} · Starting...`:B?(x="ACP · Cooldown",f="warning"):d?.lastError?(x=`ACP · ${J[b]} · Error`,f="danger"):d?.connected&&(x=`ACP · ${J[b]} · Connected`,f="success"),{icon:"brain",label:x,title:"Antigravity ACP",tone:f}},menu:e=>Se(e)});const oe=()=>{const e=n.sessions.current();if(!e)return;const r=e.directory??e.location?.directory;return{sessionID:e.id,directory:r}};return n.add(G.Command,()=>({id:"reset",title:"Antigravity ACP: Reset Session",section:"session",slash:{name:"agy-reset"},run:async()=>{const e=oe();if(!e)return;const r=T(e.sessionID),s=await y().resetSession({sessionID:e.sessionID},k(e.directory));F(e.sessionID,s,r),n.toast.show({title:"Antigravity ACP session reset",variant:"success"})}})),n.add(G.Command,()=>({id:"reload",title:"Antigravity ACP: Reload Models",section:"model",slash:{name:"agy-reload"},run:async()=>{const e=oe(),r=await y().reloadModels({},k(e?.directory));e&&U(e.sessionID,e.directory,!0),n.toast.show({title:"Antigravity models refreshed",description:`${r.modelCount} models available`,variant:"success"})}})),()=>{X.clear(),K.clear(),z.clear(),j.clear(),S.clear(),V.clear(),Q.clear(),O.clear();for(const e of R.values())clearTimeout(e);R.clear(),q.clear()}}});t.delegateEvents(["click"]);exports.default=Ve;
+`;
+const gui = define$1({
+  setup(ctx) {
+    ctx.add(Style, css);
+    const getRpc = () => ctx.client.rpc(AcpRpc);
+    const signals = /* @__PURE__ */ new Map();
+    const loaded = /* @__PURE__ */ new Set();
+    const inFlight = /* @__PURE__ */ new Set();
+    const failedAt = /* @__PURE__ */ new Map();
+    const warmedSessions = /* @__PURE__ */ new Set();
+    const startingPollTimers = /* @__PURE__ */ new Map();
+    const startingPollAttempts = /* @__PURE__ */ new Map();
+    const requestGen = /* @__PURE__ */ new Map();
+    const appliedGen = /* @__PURE__ */ new Map();
+    const fetchStatePromises = /* @__PURE__ */ new Map();
+    const sessionDirs = /* @__PURE__ */ new Map();
+    const rememberDir = (sessionID, directory) => {
+      if (directory) {
+        sessionDirs.set(sessionID, directory);
+        return directory;
+      }
+      return sessionDirs.get(sessionID);
+    };
+    const nextGen = (sessionID) => {
+      const g = (requestGen.get(sessionID) ?? 0) + 1;
+      requestGen.set(sessionID, g);
+      return g;
+    };
+    const getSessionSignal = (sessionID) => {
+      let entry = signals.get(sessionID);
+      if (!entry) {
+        entry = solidJs.createSignal(void 0);
+        signals.set(sessionID, entry);
+      }
+      return entry;
+    };
+    const buildOpts = (directory) => ({
+      ...directory ? {
+        location: {
+          directory
+        }
+      } : {},
+      signal: ctx.signal
+    });
+    const updateSessionState = (sessionID, next, gen, directory) => {
+      const resolvedDir = rememberDir(sessionID, directory);
+      if (gen !== void 0) {
+        const applied = appliedGen.get(sessionID) ?? 0;
+        if (gen < applied) return;
+        appliedGen.set(sessionID, gen);
+      } else {
+        appliedGen.set(sessionID, requestGen.get(sessionID) ?? 0);
+      }
+      const [readState, setState] = getSessionSignal(sessionID);
+      const prev = solidJs.untrack(readState);
+      loaded.add(sessionID);
+      failedAt.delete(sessionID);
+      setState(next);
+      if (prev?.starting && !next.starting && !next.connected) {
+        warmedSessions.delete(sessionID);
+      }
+      if (!next.starting) startingPollAttempts.delete(sessionID);
+      if (next.starting && !ctx.signal.aborted) {
+        solidJs.untrack(() => scheduleStartingPoll(sessionID, resolvedDir));
+      }
+    };
+    const fetchState = (sessionID, directory, force = false) => {
+      if (!sessionID || ctx.signal.aborted) return Promise.resolve();
+      const resolvedDir = rememberDir(sessionID, directory);
+      if (!force) {
+        if (loaded.has(sessionID) || inFlight.has(sessionID)) return Promise.resolve();
+        const lastFail = failedAt.get(sessionID);
+        if (lastFail !== void 0 && Date.now() - lastFail < ERROR_BACKOFF_MS) return Promise.resolve();
+      }
+      const gen = nextGen(sessionID);
+      inFlight.add(sessionID);
+      const p = getRpc().getState({
+        sessionID
+      }, buildOpts(resolvedDir)).then((next) => {
+        if (ctx.signal.aborted) return;
+        updateSessionState(sessionID, next, gen, resolvedDir);
+      }).catch(() => {
+        failedAt.set(sessionID, Date.now());
+      }).finally(() => {
+        inFlight.delete(sessionID);
+      });
+      fetchStatePromises.set(sessionID, p);
+      void p.finally(() => {
+        if (fetchStatePromises.get(sessionID) === p) fetchStatePromises.delete(sessionID);
+      });
+      return p;
+    };
+    const scheduleInitialFetch = (sessionID, directory) => {
+      if (!sessionID || loaded.has(sessionID) || inFlight.has(sessionID)) return;
+      const lastFail = failedAt.get(sessionID);
+      if (lastFail !== void 0 && Date.now() - lastFail < ERROR_BACKOFF_MS) return;
+      queueMicrotask(() => {
+        solidJs.untrack(() => fetchState(sessionID, directory, false));
+      });
+    };
+    const warmAcpSession = (sessionID, directory) => {
+      if (!sessionID || ctx.signal.aborted) return;
+      const resolvedDir = rememberDir(sessionID, directory);
+      if (warmedSessions.has(sessionID)) {
+        const cur = solidJs.untrack(() => getSessionSignal(sessionID)[0]());
+        if (cur?.connected || cur?.starting) return;
+        warmedSessions.delete(sessionID);
+      }
+      warmedSessions.add(sessionID);
+      const gen = nextGen(sessionID);
+      void getRpc().warmSession({
+        sessionID
+      }, buildOpts(resolvedDir)).then((next) => {
+        if (ctx.signal.aborted) return;
+        if (!next.starting && !next.connected) {
+          warmedSessions.delete(sessionID);
+        }
+        updateSessionState(sessionID, next, gen, resolvedDir);
+      }).catch(() => {
+        warmedSessions.delete(sessionID);
+      });
+    };
+    const scheduleStartingPoll = (sessionID, directory) => {
+      const resolvedDir = rememberDir(sessionID, directory);
+      if (!sessionID || ctx.signal.aborted || startingPollTimers.has(sessionID)) return;
+      const attempts = startingPollAttempts.get(sessionID) ?? 0;
+      startingPollAttempts.set(sessionID, attempts + 1);
+      const delay = Math.min(1500 * Math.pow(2, attempts), 12e3);
+      startingPollTimers.set(sessionID, setTimeout(() => {
+        startingPollTimers.delete(sessionID);
+        if (ctx.signal.aborted) return;
+        const cur = solidJs.untrack(() => getSessionSignal(sessionID)[0]());
+        if (!cur?.starting) {
+          startingPollAttempts.delete(sessionID);
+          return;
+        }
+        const run = () => fetchState(sessionID, resolvedDir, true);
+        const inFlightPoll = fetchStatePromises.get(sessionID);
+        const after = inFlightPoll ? inFlightPoll.then(run, run) : run();
+        void after.finally(() => {
+          if (ctx.signal.aborted) return;
+          const latest = solidJs.untrack(() => getSessionSignal(sessionID)[0]());
+          if (latest?.starting) solidJs.untrack(() => scheduleStartingPoll(sessionID, directory));
+        });
+      }, delay));
+    };
+    function AcpControlsPopover(input) {
+      const uid = solidJs.createUniqueId();
+      const [modeSaving, setModeSaving] = solidJs.createSignal(null);
+      const [reloading, setReloading] = solidJs.createSignal(false);
+      const [actionError, setActionError] = solidJs.createSignal(null);
+      const [now, setNow] = solidJs.createSignal(Date.now());
+      const sessionID = () => input.session.id;
+      const directory = () => input.session.directory;
+      const state = () => getSessionSignal(sessionID())[0]();
+      solidJs.createEffect(() => {
+        const sid = sessionID();
+        const dir = directory();
+        solidJs.untrack(() => fetchState(sid, dir, true));
+      });
+      solidJs.createEffect(() => {
+        const until = state()?.cooldownUntil;
+        if (!until || until <= Date.now()) return;
+        setNow(Date.now());
+        const id = setInterval(() => {
+          const t = Date.now();
+          setNow(t);
+          if (t >= until) clearInterval(id);
+        }, 1e3);
+        solidJs.onCleanup(() => clearInterval(id));
+      });
+      const activeMode = () => state()?.mode ?? "auto";
+      const activeModeMeta = () => MODE_OPTIONS.find((m) => m.id === activeMode()) ?? MODE_OPTIONS[0];
+      const cooldownSeconds = () => {
+        const until = state()?.cooldownUntil;
+        if (!until) return 0;
+        const rem = until - now();
+        return rem > 0 ? Math.ceil(rem / 1e3) : 0;
+      };
+      const dotState = () => {
+        const st = state();
+        if (st?.busy) return "busy";
+        if (st?.starting) return "busy";
+        if (cooldownSeconds() > 0) return "cooldown";
+        if (st?.lastError) return "error";
+        if (st?.connected) return "connected";
+        return "idle";
+      };
+      const statusText = () => {
+        const st = state();
+        if (st?.busy) return "Running";
+        if (st?.starting) return "Starting...";
+        const secs = cooldownSeconds();
+        if (secs > 0) return `Cooldown · ${secs}s`;
+        if (st?.lastError) return "Error";
+        if (st?.connected) return "Connected";
+        return "Standby";
+      };
+      const alertInfo = () => {
+        const localErr = actionError();
+        if (localErr) return {
+          tone: "danger",
+          text: localErr
+        };
+        const secs = cooldownSeconds();
+        const st = state();
+        if (secs > 0) {
+          return {
+            tone: "warning",
+            text: `Circuit breaker paused requests for ${secs}s after upstream API error${st?.lastError ? `: ${st.lastError}` : "."}`
+          };
+        }
+        if (st?.lastError) return {
+          tone: "danger",
+          text: st.lastError
+        };
+        return void 0;
+      };
+      const bridgeBadgeText = () => {
+        const st = state();
+        return st && st.relayedToolCount > 0 ? `Code Mode (${st.relayedToolCount})` : "Code Mode";
+      };
+      const selectMode = async (mode) => {
+        if (modeSaving() !== null || activeMode() === mode) return;
+        const sid = sessionID();
+        const dir = directory();
+        setActionError(null);
+        setModeSaving(mode);
+        const gen = nextGen(sid);
+        try {
+          const next = await getRpc().setMode({
+            sessionID: sid,
+            mode
+          }, buildOpts(dir));
+          updateSessionState(sid, next, gen);
+        } catch (err) {
+          setActionError(fmtErr(err));
+        } finally {
+          setModeSaving(null);
+        }
+      };
+      const handleReloadModels = async () => {
+        if (reloading()) return;
+        const sid = sessionID();
+        const dir = directory();
+        setActionError(null);
+        setReloading(true);
+        try {
+          const res = await getRpc().reloadModels({}, buildOpts(dir));
+          void fetchState(sid, dir, true);
+          ctx.toast.show({
+            title: "Antigravity models refreshed",
+            description: `${res.modelCount} models available`,
+            variant: "success"
+          });
+        } catch (err) {
+          setActionError(fmtErr(err));
+        } finally {
+          setReloading(false);
+        }
+      };
+      const modeHeadingId = `${uid}-mode`;
+      const modeHintId = `${uid}-mode-hint`;
+      return (() => {
+        var _el$ = _tmpl$(), _el$2 = _el$.firstChild, _el$3 = _el$2.firstChild, _el$4 = _el$3.firstChild, _el$5 = _el$4.nextSibling, _el$6 = _el$3.nextSibling, _el$7 = _el$6.firstChild, _el$8 = _el$2.nextSibling, _el$9 = _el$8.firstChild, _el$0 = _el$9.firstChild, _el$1 = _el$9.nextSibling, _el$10 = _el$1.nextSibling, _el$11 = _el$8.nextSibling, _el$12 = _el$11.firstChild, _el$13 = _el$12.firstChild, _el$14 = _el$13.nextSibling, _el$15 = _el$11.nextSibling;
+        web.insert(_el$5, statusText);
+        web.insert(_el$7, bridgeBadgeText);
+        web.insert(_el$, web.createComponent(solidJs.Show, {
+          get when() {
+            return alertInfo();
+          },
+          children: (info) => (() => {
+            var _el$16 = _tmpl$2(), _el$17 = _el$16.firstChild, _el$18 = _el$17.nextSibling;
+            web.insert(_el$17, web.createComponent(ctx.ui.Icon, {
+              get name() {
+                return info().tone === "warning" ? "warning" : "circle-exclamation";
+              },
+              size: "small"
+            }));
+            web.insert(_el$18, () => info().text);
+            web.effect((_p$) => {
+              var _v$ = info().tone, _v$2 = info().text;
+              _v$ !== _p$.e && web.setAttribute(_el$16, "data-tone", _p$.e = _v$);
+              _v$2 !== _p$.t && web.setAttribute(_el$16, "title", _p$.t = _v$2);
+              return _p$;
+            }, {
+              e: void 0,
+              t: void 0
+            });
+            return _el$16;
+          })()
+        }), _el$8);
+        web.setAttribute(_el$0, "id", modeHeadingId);
+        web.setAttribute(_el$1, "aria-labelledby", modeHeadingId);
+        web.insert(_el$1, web.createComponent(solidJs.For, {
+          each: MODE_OPTIONS,
+          children: (opt) => {
+            const selected = () => activeMode() === opt.id;
+            const saving = () => modeSaving() === opt.id;
+            return (() => {
+              var _el$19 = _tmpl$4(), _el$20 = _el$19.firstChild;
+              _el$19.$$click = () => void selectMode(opt.id);
+              web.setAttribute(_el$19, "aria-describedby", modeHintId);
+              web.insert(_el$20, () => opt.label);
+              web.insert(_el$19, web.createComponent(solidJs.Show, {
+                get when() {
+                  return !saving();
+                },
+                get fallback() {
+                  return web.createComponent(ctx.ui.Loader, {
+                    size: "small"
+                  });
+                },
+                get children() {
+                  return web.createComponent(solidJs.Show, {
+                    get when() {
+                      return selected();
+                    },
+                    get children() {
+                      var _el$21 = _tmpl$3();
+                      web.insert(_el$21, web.createComponent(ctx.ui.Icon, {
+                        name: "check-small",
+                        size: "small"
+                      }));
+                      return _el$21;
+                    }
+                  });
+                }
+              }), null);
+              web.effect((_p$) => {
+                var _v$3 = selected(), _v$4 = modeSaving() !== null;
+                _v$3 !== _p$.e && web.setAttribute(_el$19, "aria-pressed", _p$.e = _v$3);
+                _v$4 !== _p$.t && (_el$19.disabled = _p$.t = _v$4);
+                return _p$;
+              }, {
+                e: void 0,
+                t: void 0
+              });
+              return _el$19;
+            })();
+          }
+        }));
+        web.setAttribute(_el$10, "id", modeHintId);
+        web.insert(_el$10, () => activeModeMeta().detail);
+        web.insert(_el$14, bridgeBadgeText);
+        web.insert(_el$15, web.createComponent(ctx.ui.Button, {
+          size: "small",
+          variant: "neutral",
+          icon: "refresh",
+          get busy() {
+            return reloading();
+          },
+          "class": "agy-action-btn",
+          onClick: () => void handleReloadModels(),
+          get children() {
+            return `Models (${state()?.modelCount ?? 9})`;
+          }
+        }));
+        web.effect(() => web.setAttribute(_el$4, "data-state", dotState()));
+        return _el$;
+      })();
+    }
+    ctx.add(ComposerPill, {
+      id: "controls",
+      order: -10,
+      show(input) {
+        const model = input.screen.composer.model();
+        if (model?.providerID !== ACP_PROVIDER_ID) return void 0;
+        const sessionID = input.session.id;
+        const directory = input.session.directory;
+        const [readState] = solidJs.untrack(() => getSessionSignal(sessionID));
+        scheduleInitialFetch(sessionID, directory);
+        solidJs.untrack(() => warmAcpSession(sessionID, directory));
+        const state = readState();
+        const activeMode = state?.mode ?? "auto";
+        const cooldownActive = Boolean(state?.cooldownUntil && state.cooldownUntil > Date.now());
+        if (state?.starting) {
+          solidJs.untrack(() => scheduleStartingPoll(sessionID, directory));
+        }
+        let label = `ACP · ${MODE_LABELS[activeMode]}`;
+        let tone;
+        if (state?.busy) {
+          label = `ACP · ${MODE_LABELS[activeMode]} · Running`;
+          tone = "success";
+        } else if (state?.starting) {
+          label = `ACP · ${MODE_LABELS[activeMode]} · Starting...`;
+        } else if (cooldownActive) {
+          label = "ACP · Cooldown";
+          tone = "warning";
+        } else if (state?.lastError) {
+          label = `ACP · ${MODE_LABELS[activeMode]} · Error`;
+          tone = "danger";
+        } else if (state?.connected) {
+          label = `ACP · ${MODE_LABELS[activeMode]} · Connected`;
+          tone = "success";
+        }
+        return {
+          icon: "brain",
+          label,
+          title: "Antigravity ACP",
+          tone
+        };
+      },
+      menu: (input) => AcpControlsPopover(input)
+    });
+    const currentSessionTarget = () => {
+      const cur = ctx.sessions.current();
+      if (!cur) return void 0;
+      const directory = cur.directory ?? cur.location?.directory;
+      return {
+        sessionID: cur.id,
+        directory
+      };
+    };
+    ctx.add(Command, () => ({
+      id: "reset",
+      title: "Antigravity ACP: Reset Session",
+      section: "session",
+      slash: {
+        name: "agy-reset"
+      },
+      run: async () => {
+        const target = currentSessionTarget();
+        if (!target) return;
+        const gen = nextGen(target.sessionID);
+        const next = await getRpc().resetSession({
+          sessionID: target.sessionID
+        }, buildOpts(target.directory));
+        updateSessionState(target.sessionID, next, gen);
+        ctx.toast.show({
+          title: "Antigravity ACP session reset",
+          variant: "success"
+        });
+      }
+    }));
+    ctx.add(Command, () => ({
+      id: "reload",
+      title: "Antigravity ACP: Reload Models",
+      section: "model",
+      slash: {
+        name: "agy-reload"
+      },
+      run: async () => {
+        const target = currentSessionTarget();
+        const res = await getRpc().reloadModels({}, buildOpts(target?.directory));
+        if (target) void fetchState(target.sessionID, target.directory, true);
+        ctx.toast.show({
+          title: "Antigravity models refreshed",
+          description: `${res.modelCount} models available`,
+          variant: "success"
+        });
+      }
+    }));
+    return () => {
+      signals.clear();
+      loaded.clear();
+      inFlight.clear();
+      failedAt.clear();
+      warmedSessions.clear();
+      requestGen.clear();
+      appliedGen.clear();
+      fetchStatePromises.clear();
+      sessionDirs.clear();
+      for (const t of startingPollTimers.values()) clearTimeout(t);
+      startingPollTimers.clear();
+      startingPollAttempts.clear();
+    };
+  }
+});
+web.delegateEvents(["click"]);
+module.exports = gui;

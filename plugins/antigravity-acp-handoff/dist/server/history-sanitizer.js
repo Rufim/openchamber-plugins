@@ -187,17 +187,19 @@ export function extractTrailingUserMessages(prompt) {
     for(let i = assistantIndex + 1; i < prompt.length; i++){
         const msg = prompt[i];
         if (msg.role !== "user") continue;
-        const blocks = [];
-        appendUserMessageBlocks(msg, blocks);
         const parts = [];
-        for (const b of blocks){
-            if (b.type === "text") {
-                const stripped = b.text.replace(/<system-update>\s*<\/system-update>/g, "").trim();
-                if (stripped) parts.push(stripped);
-            } else if (b.type === "image") {
-                parts.push(`[attached image: ${b.mimeType}]`);
-            } else if (b.type === "resource_link") {
-                parts.push(`[attached file: ${b.name}]`);
+        for (const part of msg.content){
+            if (part.type === "text") {
+                const cleaned = part.text.replace(/<system-update>\s*<\/system-update>/g, "").trim();
+                if (cleaned) parts.push(cleaned);
+            } else if (part.type === "file") {
+                const mime = part.mediaType || "application/octet-stream";
+                if (mime.startsWith("image/")) {
+                    parts.push(`[attached image: ${mime}]`);
+                } else {
+                    const name = part.filename || "attachment";
+                    parts.push(`[attached file: ${name} (${mime})]`);
+                }
             }
         }
         const text = parts.join("\n").trim();
@@ -298,7 +300,7 @@ function fileDataToBase64(data) {
     }
     if (typeof data === "string") {
         if (data.startsWith("data:")) {
-            const match = /^data:[^;]+;base64,(.*)$/s.exec(data);
+            const match = /^data:[^,]*;base64,(.*)$/s.exec(data);
             if (!match) return undefined;
             const payload = match[1];
             if (!payload || payload.length === 0) return undefined;

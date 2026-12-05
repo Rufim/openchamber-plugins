@@ -262,6 +262,7 @@ export class SessionBridgeManager {
     disposed = false;
     activeProcs = new Set();
     intentionallyDisposed = new WeakSet();
+    appliedModelByProc = new WeakMap();
     warmSpare;
     warmSpareLock;
     warmedIdleSessions = [];
@@ -295,7 +296,7 @@ export class SessionBridgeManager {
                 return s?.contextSnapshot?.mcpDescriptors ?? [];
             },
             callTool: (sessionID, toolName, args, signal)=>this.handleIncomingMcpCall(sessionID, toolName, args, signal)
-        });
+        }, options?.mcpRelayOptions);
         getLiveBridgeMap().set(this.defaultCwd, this);
     }
     async start() {
@@ -563,8 +564,11 @@ export class SessionBridgeManager {
             const proc = this.createProcFn({
                 cwd: targetCwd,
                 dangerouslySkipPermissions: false,
-                onUpdate: (_sid, update)=>{
-                    if (holder.owner) this.handleAcpUpdate(holder.owner, update);
+                onUpdate: (sid, update)=>{
+                    const owner = holder.owner;
+                    if (!owner || owner.proc !== proc) return;
+                    if (owner.acpSessionId && sid && sid !== owner.acpSessionId) return;
+                    this.handleAcpUpdate(owner, update);
                 },
                 onPermissionRequest: (params)=>holder.owner ? this.handlePermissionRequest(holder.owner, params) : Promise.resolve({
                         outcome: "cancelled"
@@ -738,21 +742,7 @@ export class SessionBridgeManager {
         return this.getState(sessionID);
     }
     async setCodeMode(sessionID, _codeModeEnabled) {
-        const s = this.getOrCreateSession(sessionID);
-        const codeModeEnabled = true;
-        s.codeModeEnabled = codeModeEnabled;
-        if (s.contextSnapshot) {
-            const { mcpDescriptors, mcpSafeToOriginal } = codeModeEnabled ? buildDescriptors(s.contextSnapshot.tools, true, s.contextSnapshot.codeModeCatalog) : {
-                mcpDescriptors: [],
-                mcpSafeToOriginal: new Map()
-            };
-            s.contextSnapshot = {
-                ...s.contextSnapshot,
-                mcpDescriptors,
-                mcpSafeToOriginal
-            };
-        }
-        await this.resetSession(sessionID);
+        this.getOrCreateSession(sessionID);
         return this.getState(sessionID);
     }
     async resetSession(sessionID) {
@@ -792,6 +782,7 @@ export class SessionBridgeManager {
                 s.acpSessionId = undefined;
                 s.lastModelId = undefined;
                 s.lastModeApplied = undefined;
+                s.lastInstructionsSent = undefined;
                 s.lastError = null;
                 s.pendingFreshHandoff = undefined;
                 s.settlingPrompt = undefined;
@@ -804,6 +795,14 @@ export class SessionBridgeManager {
         }
         this.notifyChanged(sessionID);
         return this.getState(sessionID);
+    }
+    async forgetSession(sessionID) {
+        await this.resetSession(sessionID);
+        const cur = this.sessions.get(sessionID);
+        if (cur && !cur.activeTurn && !cur.startLock && !cur.resetLock && (cur.foregroundCount ?? 0) === 0) {
+            this.untrackWarmedIdle(sessionID);
+            this.sessions.delete(sessionID);
+        }
     }
     async handleInterrupt(sessionID, reason = "Cancelled") {
         const s = this.sessions.get(sessionID);
@@ -1058,7 +1057,11 @@ export class SessionBridgeManager {
                 proc = this.createProcFn({
                     cwd: s.cwd,
                     dangerouslySkipPermissions: false,
-                    onUpdate: (_sid, update)=>this.handleAcpUpdate(s, update),
+                    onUpdate: (sid, update)=>{
+                        if (s.proc !== proc) return;
+                        if (s.acpSessionId && sid && sid !== s.acpSessionId) return;
+                        this.handleAcpUpdate(s, update);
+                    },
                     onPermissionRequest: (params)=>this.handlePermissionRequest(s, params),
                     onExit: (code, signal, tail)=>{
                         this.handleProcExit(s, proc, code, signal, tail, disposedByBridge);
@@ -1350,7 +1353,6 @@ export class SessionBridgeManager {
                 if (!entry.resolved) {
                     entry.resolved = true;
                     turn.pendingMcpCalls.delete(toolCallId);
-                    turn.dispatchedCallIds.delete(toolCallId);
                     resolve({
                         content: [
                             {
@@ -1541,9 +1543,6 @@ export class SessionBridgeManager {
             if (typeof update.used === "number" && Number.isFinite(update.used) && update.used > 0) {
                 turn.lastContextUsed = update.used;
             }
-            if (typeof update.size === "number" && Number.isFinite(update.size) && update.size > 0) {
-                turn.lastContextSize = update.size;
-            }
             return;
         }
         if (kind === "agent_thought_chunk") {
@@ -1664,6 +1663,7 @@ export class SessionBridgeManager {
                 return;
             }
             const status = String(update.status ?? "");
+            const isTerminal = status === "completed" || status === "failed" || status === "error" || status === "cancelled";
             if (kind === "tool_call" && !turn.activeNativeTools.has(callId)) {
                 this.closeOpenBlocks(turn);
                 turn.activeNativeTools.add(callId);
@@ -1697,9 +1697,11 @@ export class SessionBridgeManager {
                         }
                     }
                 });
-                return;
+                if (!isTerminal) {
+                    return;
+                }
             }
-            if ((status === "completed" || status === "failed" || status === "error" || status === "cancelled") && turn.activeNativeTools.has(callId)) {
+            if (isTerminal && turn.activeNativeTools.has(callId)) {
                 turn.activeNativeTools.delete(callId);
                 const displayName = `acp_${name}`;
                 const isError = status !== "completed";
@@ -2128,16 +2130,14 @@ export class SessionBridgeManager {
                             for (const callId of [
                                 ...existingTurn.dispatchedCallIds
                             ]){
+                                const res = matchedResults.get(callId);
+                                if (!res) continue;
                                 existingTurn.dispatchedCallIds.delete(callId);
                                 const pending = existingTurn.pendingMcpCalls.get(callId);
                                 if (!pending) continue;
                                 existingTurn.pendingMcpCalls.delete(callId);
                                 if (!pending.resolved) {
                                     pending.resolved = true;
-                                    const res = matchedResults.get(callId) ?? {
-                                        text: "Tool returned no output",
-                                        isError: false
-                                    };
                                     resolvedCalls.push({
                                         pending,
                                         res
@@ -2147,12 +2147,14 @@ export class SessionBridgeManager {
                             let steeringPrefix = "";
                             if (resolvedCalls.length > 0) {
                                 const trailing = extractTrailingUserMessages(options.prompt);
-                                const alreadySent = existingTurn.forwardedSteering?.assistantIndex === trailing.assistantIndex ? existingTurn.forwardedSteering.count : 0;
-                                const fresh = trailing.messages.slice(alreadySent);
+                                const prevSent = existingTurn.forwardedSteering?.assistantIndex === trailing.assistantIndex ? existingTurn.forwardedSteering.sent : [];
+                                const fresh = trailing.messages.filter((m, idx)=>prevSent[idx] !== m);
                                 if (fresh.length > 0) {
                                     existingTurn.forwardedSteering = {
                                         assistantIndex: trailing.assistantIndex,
-                                        count: trailing.messages.length
+                                        sent: [
+                                            ...trailing.messages
+                                        ]
                                     };
                                     steeringPrefix = `<user_steering_message>\n` + `The user sent the following message while this tool was running. Read it carefully and act on it immediately:\n\n` + `${fresh.join("\n\n")}\n` + `</user_steering_message>\n\n`;
                                 }
@@ -2282,7 +2284,8 @@ export class SessionBridgeManager {
                     let { proc, acpSessionId, freshSession } = ensured;
                     let ensuredGeneration = s.startGeneration;
                     const applyModelTarget = async ()=>{
-                        if (s.lastModelId !== target.acpModelId) {
+                        const procModel = bridge.appliedModelByProc.get(proc);
+                        if (freshSession || procModel !== target.acpModelId || s.lastModelId !== target.acpModelId) {
                             let applied = false;
                             try {
                                 await proc.setModel(acpSessionId, target.acpModelId);
@@ -2299,6 +2302,7 @@ export class SessionBridgeManager {
                                 }
                             }
                             if (applied) {
+                                bridge.appliedModelByProc.set(proc, target.acpModelId);
                                 s.lastModelId = target.acpModelId;
                             }
                         }
@@ -2334,9 +2338,6 @@ export class SessionBridgeManager {
                         },
                         ...basePromptBlocks
                     ] : basePromptBlocks;
-                    if (shouldSendInstructions) {
-                        s.lastInstructionsSent = userInstructions;
-                    }
                     const turn = {
                         bufferedParts: [],
                         partSeq: 0,
@@ -2383,13 +2384,19 @@ export class SessionBridgeManager {
                                     const error = new Error(transientMsg);
                                     turn.promptError = error;
                                     s.lastError = error.message;
-                                    bridge.finishControllerWithError(turn, error);
-                                    if (s.activeTurn === turn) s.activeTurn = undefined;
+                                    const awaitingToolResult = !turn.controller && turn.dispatchedCallIds.size > 0;
+                                    if (!awaitingToolResult) {
+                                        bridge.finishControllerWithError(turn, error);
+                                        if (s.activeTurn === turn) s.activeTurn = undefined;
+                                    }
                                     bridge.notifyChanged(sessionID);
                                     return;
                                 }
                                 turn.promptSettled = true;
                                 turn.promptResult = res;
+                                if (shouldSendInstructions) {
+                                    s.lastInstructionsSent = userInstructions;
+                                }
                                 s.lastError = null;
                                 if (turn.flushTimer) {
                                     clearTimeout(turn.flushTimer);
@@ -2450,10 +2457,13 @@ export class SessionBridgeManager {
                                     }
                                 }
                                 turn.pendingMcpCalls.clear();
-                                turn.dispatchedCallIds.clear();
+                                const awaitingToolResult = !turn.controller && turn.dispatchedCallIds.size > 0;
                                 s.lastError = error.message;
-                                bridge.finishControllerWithError(turn, error);
-                                if (s.activeTurn === turn) s.activeTurn = undefined;
+                                if (!awaitingToolResult) {
+                                    turn.dispatchedCallIds.clear();
+                                    bridge.finishControllerWithError(turn, error);
+                                    if (s.activeTurn === turn) s.activeTurn = undefined;
+                                }
                                 bridge.notifyChanged(sessionID);
                             });
                         };

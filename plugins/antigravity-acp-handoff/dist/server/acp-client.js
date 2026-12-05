@@ -387,6 +387,8 @@ export class AcpProcess {
     decoder = new StringDecoder("utf8");
     stderrLines = [];
     closed = false;
+    exited = false;
+    exitPromise;
     constructor(options){
         this.options = options;
         const args = [
@@ -413,6 +415,17 @@ export class AcpProcess {
             ],
             env: buildAgySpawnEnv()
         });
+        this.proc.stdin.on("error", ()=>{});
+        this.proc.stdout.on("error", ()=>{});
+        this.proc.stderr.on("error", ()=>{});
+        let resolveExit;
+        this.exitPromise = new Promise((r)=>{
+            resolveExit = r;
+        });
+        const markExited = ()=>{
+            this.exited = true;
+            resolveExit();
+        };
         this.proc.stdout.on("data", (chunk)=>{
             this.buffer += this.decoder.write(chunk);
             let nl;
@@ -432,6 +445,7 @@ export class AcpProcess {
         });
         this.proc.on("error", (err)=>{
             this.closed = true;
+            markExited();
             if (err?.code === "ENOENT") {
                 this.failAllPending(new AgyNotFoundError(binary));
                 return;
@@ -440,6 +454,7 @@ export class AcpProcess {
         });
         this.proc.on("exit", (code, signal)=>{
             this.closed = true;
+            markExited();
             const tail = this.stderrLines.join("\n");
             this.failAllPending(new Error(`agy acp exited unexpectedly (code=${code}, signal=${signal})${tail ? `\n${tail}` : ""}`));
             this.options.onExit?.(code, signal, tail);
@@ -535,8 +550,10 @@ export class AcpProcess {
         };
     }
     write(payload) {
-        if (this.closed || !this.proc.stdin.writable) return;
-        this.proc.stdin.write(`${JSON.stringify(payload)}\n`);
+        if (this.closed || this.proc.stdin.destroyed || !this.proc.stdin.writable) return;
+        try {
+            this.proc.stdin.write(`${JSON.stringify(payload)}\n`);
+        } catch  {}
     }
     request(method, params, timeoutMs) {
         if (this.closed) {
@@ -670,7 +687,7 @@ export class AcpProcess {
         } catch  {}
         if (process.platform === "win32" && this.proc.pid) {
             try {
-                spawn("taskkill", [
+                const killer = spawn("taskkill", [
                     "/PID",
                     String(this.proc.pid),
                     "/T",
@@ -678,7 +695,9 @@ export class AcpProcess {
                 ], {
                     stdio: "ignore",
                     windowsHide: true
-                }).unref?.();
+                });
+                killer.once("error", ()=>{});
+                killer.unref?.();
             } catch  {}
         }
         try {
@@ -704,16 +723,19 @@ export class AcpProcess {
         }, 5_000).catch(()=>undefined);
     }
     async dispose() {
-        if (this.closed) return;
-        this.closed = true;
-        this.failAllPending(new Error("AcpProcess disposed"));
-        this.killTree(false);
+        if (!this.closed) {
+            this.closed = true;
+            this.failAllPending(new Error("AcpProcess disposed"));
+            this.killTree(false);
+        }
+        if (this.exited) return;
         await new Promise((resolve)=>{
             const timer = setTimeout(()=>{
                 this.killTree(true);
                 resolve();
             }, 1_500);
-            this.proc.once("exit", ()=>{
+            timer.unref?.();
+            this.exitPromise.then(()=>{
                 clearTimeout(timer);
                 resolve();
             });

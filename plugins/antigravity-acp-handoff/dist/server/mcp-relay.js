@@ -22,6 +22,7 @@ export function normalizeMcpInputSchema(schema) {
     delete copy.$schema;
     return copy;
 }
+const DEFAULT_MAX_BODY_BYTES = 32 * 1024 * 1024;
 export class McpRelayServer {
     handlers;
     token;
@@ -34,15 +35,22 @@ export class McpRelayServer {
     namespaceNetnsPid;
     namespaceProxyLock;
     startPromise;
-    constructor(handlers){
+    maxBodyBytes;
+    enableNamespaceProxy;
+    constructor(handlers, options){
         this.handlers = handlers;
         this.token = crypto.randomBytes(24).toString("hex");
+        this.maxBodyBytes = options?.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
+        this.enableNamespaceProxy = options?.enableNamespaceProxy ?? true;
+    }
+    isChildAlive(child) {
+        return child.exitCode === null && child.signalCode === null;
     }
     isNamespaceProxyAlive(netnsPid) {
-        return this.namespaceNetnsPid === netnsPid && this.namespaceChildren.length === 2 && this.namespaceChildren.every((c)=>c.exitCode === null && !c.killed) && !!this.namespaceSocket && existsSync(this.namespaceSocket);
+        return this.namespaceNetnsPid === netnsPid && this.namespaceChildren.length === 2 && this.namespaceChildren.every((c)=>this.isChildAlive(c)) && !!this.namespaceSocket && existsSync(this.namespaceSocket);
     }
     async ensureNamespaceProxy() {
-        if (!this.port || !this.started) return;
+        if (!this.enableNamespaceProxy || !this.port || !this.started) return;
         const pidFile = `${process.env.HOME}/.local/state/agy-tj/netns.pid`;
         if (!existsSync(pidFile)) return;
         const netnsPid = readFileSync(pidFile, "utf8").trim();
@@ -70,6 +78,9 @@ export class McpRelayServer {
             ], {
                 stdio: "ignore"
             });
+            host.once("error", ()=>{
+                this.stopNamespaceProxy();
+            });
             this.namespaceChildren = [
                 host
             ];
@@ -89,10 +100,13 @@ export class McpRelayServer {
                 "-n",
                 "--",
                 "socat",
-                `TCP-LISTEN:${this.port},fork,reuseaddr`,
+                `TCP-LISTEN:${this.port},fork,reuseaddr,bind=127.0.0.1`,
                 `UNIX-CONNECT:${socket}`
             ], {
                 stdio: "ignore"
+            });
+            guest.once("error", ()=>{
+                this.stopNamespaceProxy();
             });
             this.namespaceChildren = [
                 host,
@@ -120,9 +134,17 @@ export class McpRelayServer {
     }
     stopNamespaceProxy() {
         for (const child of this.namespaceChildren){
+            if (!this.isChildAlive(child)) continue;
             try {
                 child.kill("SIGTERM");
             } catch  {}
+            const killTimer = setTimeout(()=>{
+                try {
+                    if (this.isChildAlive(child)) child.kill("SIGKILL");
+                } catch  {}
+            }, 500);
+            killTimer.unref?.();
+            child.once("exit", ()=>clearTimeout(killTimer));
         }
         this.namespaceChildren = [];
         this.namespaceNetnsPid = undefined;
@@ -301,8 +323,32 @@ export class McpRelayServer {
                 return;
             }
             const chunks = [];
+            let totalBytes = 0;
+            let tooLarge = false;
             for await (const chunk of req){
-                chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+                if (tooLarge) continue;
+                const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+                totalBytes += buf.length;
+                if (totalBytes > this.maxBodyBytes) {
+                    tooLarge = true;
+                    chunks.length = 0;
+                    continue;
+                }
+                chunks.push(buf);
+            }
+            if (tooLarge) {
+                res.writeHead(413, {
+                    "Content-Type": "application/json"
+                });
+                res.end(JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: null,
+                    error: {
+                        code: -32600,
+                        message: "Request body too large"
+                    }
+                }));
+                return;
             }
             const rawBody = Buffer.concat(chunks).toString("utf8");
             let msg;
