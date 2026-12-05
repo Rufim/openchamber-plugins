@@ -1,5 +1,5 @@
---- /tmp/opencode/inspect-081/index.orig.js	2026-12-02 09:02:26.379649795 +0300
-+++ b/dist/index.js	2026-12-02 09:02:30.042067681 +0300
+--- a/dist/index.js
++++ b/dist/index.js
 @@ -3143,54 +3143,8 @@
    }),
    // Opus 4.5 takes `low` to `high` only; the CLI clamps `xhigh` and `max`
@@ -96,7 +96,126 @@
      const item = byLowerId.get(name.toLowerCase());
      if (!item) {
        unknown.push(name);
-@@ -18271,6 +18256,19 @@
+@@ -9319,6 +9304,67 @@
+     merged.set(toKey, { ...record, updatedAt: Date.now() });
+   });
+ }
++// PATCH(local): when `claude` is a remote SSH wrapper (e.g. a devbox VM shim),
++// session transcripts live on the remote host under ~/.claude/projects/, not
++// on the local filesystem. A local existsSync() always returns false after a
++// restart and drops --resume into a truncated text replay. Check local first;
++// only if missing locally and cliPath resolves to an SSH wrapper script (or
++// CLAUDE_CODE_SSH_HOST is set), probe the remote host for <sessionId>.jsonl.
++var __remoteSshHostCache = /* @__PURE__ */ new Map();
++function resolveRemoteSshHost(cliPath) {
++  const explicit = process.env.CLAUDE_CODE_SSH_HOST?.trim();
++  if (explicit) return explicit;
++  const key = String(cliPath || "claude");
++  if (__remoteSshHostCache.has(key)) return __remoteSshHostCache.get(key);
++  let host = null;
++  try {
++    const fsMod = process.getBuiltinModule?.("fs");
++    const pathMod = process.getBuiltinModule?.("path");
++    if (fsMod && pathMod) {
++      let resolved = key;
++      if (!pathMod.isAbsolute(resolved)) {
++        for (const dir of (process.env.PATH || "").split(pathMod.delimiter)) {
++          if (!dir) continue;
++          const cand = pathMod.join(dir, resolved);
++          if (fsMod.existsSync(cand)) { resolved = cand; break; }
++        }
++      }
++      const st = fsMod.statSync(resolved);
++      if (st.isFile() && st.size > 0 && st.size < 65536) {
++        const text = fsMod.readFileSync(resolved, "utf8");
++        if (text.startsWith("#!")) {
++          const body = text.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
++          const m = body.match(/\bssh\s+(?:-[a-zA-Z]\s+[^\s]+\s+|-[^\s]+\s+)*([a-zA-Z0-9][a-zA-Z0-9._@-]*)\s+["']/);
++          if (m) host = m[1];
++        }
++      }
++    }
++  } catch {
++  }
++  __remoteSshHostCache.set(key, host);
++  return host;
++}
++function transcriptExistsAt(filePath, cliPath) {
++  const fsMod = process.getBuiltinModule?.("fs");
++  if (fsMod?.existsSync(filePath)) return true;
++  const sshHost = resolveRemoteSshHost(cliPath);
++  if (!sshHost) return false;
++  try {
++    const pathMod = process.getBuiltinModule?.("path");
++    const cpMod = process.getBuiltinModule?.("child_process");
++    if (!pathMod || !cpMod) return false;
++    const base = pathMod.basename(filePath);
++    if (!/^[A-Za-z0-9._-]+\.jsonl$/.test(base)) return false;
++    const r = cpMod.spawnSync(
++      "ssh",
++      ["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=2", sshHost, `find "$HOME/.claude/projects" -maxdepth 2 -name '${base}' -print -quit | grep -q .`],
++      { stdio: "ignore", timeout: 3500 }
++    );
++    return r.status === 0;
++  } catch {
++    return false;
++  }
++}
+ function findResumePoint(opts) {
+   const record = load2().get(opts.sessionKey);
+   if (!record) {
+@@ -9337,7 +9383,7 @@
+   if (!continuesRecordedConversation(record.chain, opts.prompt, { version: record.version ?? 1 })) {
+     return refuse("conversation-changed");
+   }
+-  if (!existsSync2(opts.transcriptPath(record.claudeSessionId))) {
++  if (!transcriptExistsAt(opts.transcriptPath(record.claudeSessionId), opts.cliPath)) {
+     return refuse("transcript-gone");
+   }
+   return { claudeSessionId: record.claudeSessionId, matched: record.chain.length };
+@@ -9362,7 +9408,7 @@
+       refusal = "parent-still-writing";
+       continue;
+     }
+-    if (!existsSync2(opts.transcriptPath(record.claudeSessionId, record.configDir))) {
++    if (!transcriptExistsAt(opts.transcriptPath(record.claudeSessionId, record.configDir), opts.cliPath)) {
+       refusal = "transcript-gone";
+       continue;
+     }
+@@ -9426,7 +9472,7 @@
+     }
+     const keyCwd = sessionKeyCwd(key);
+     const siblingCwd = keyCwd !== void 0 && keyCwd !== sessionKeyCwd(opts.sessionKey) ? keyCwd : void 0;
+-    if (!existsSync2(opts.transcriptPath(record.claudeSessionId, record.configDir, siblingCwd))) {
++    if (!((crossAccount || siblingCwd) ? process.getBuiltinModule?.("fs")?.existsSync(opts.transcriptPath(record.claudeSessionId, record.configDir, siblingCwd)) : transcriptExistsAt(opts.transcriptPath(record.claudeSessionId, record.configDir, siblingCwd), opts.cliPath))) {
+       refusal = "sibling-transcript-gone";
+       continue;
+     }
+@@ -9721,7 +9767,13 @@
+     }
+     const real = io.realpath(candidate.path);
+     const fileDirs = [.../* @__PURE__ */ new Set([dirname3(candidate.path), ...real ? [dirname3(real)] : []])];
+-    const covered = visible.every((shown) => shown.includes(text)) && !hasLiveImport(content, fileDirs, io);
++    // PATCH(local): also treat a memory file as covered when OpenCode already
++    // forwarded `Instructions from: <path>` in the system prompt, so a
++    // mid-session edit does not drop the file from claudeMdExcludes and let
++    // Claude Code CLI load a second, newer copy from disk alongside OpenCode's
++    // frozen copy + `<system-update>` diffs.
++    const forwardedHeaders = [.../* @__PURE__ */ new Set([candidate.path, ...real ? [real] : []])].map((p) => `Instructions from: ${p}`);
++    const covered = visible.every((shown) => shown.includes(text) || forwardedHeaders.some((h) => `\n${shown}\n`.includes(`\n${h}\n`))) && !hasLiveImport(content, fileDirs, io);
+     judged.set(candidate.path, covered ? { candidate, digest: digestOf(content) } : null);
+   }
+   const out = [];
+@@ -18058,7 +18110,7 @@
+   if (process2.cliPath && process2.cliPath !== opts.cliPath) return { refused: "another-claude-binary" };
+   const model = argValue(process2.cliArgs, "--model");
+   if (!model) return { refused: "conversation-model-unknown" };
+-  if (!existsSync6(join23(opts.transcriptDir, `${claudeSessionId}.jsonl`))) {
++  if (!transcriptExistsAt(`${opts.transcriptDir}/${claudeSessionId}.jsonl`, opts.cliPath)) {
+     return { refused: "transcript-gone" };
+   }
+   if (!await opts.cliSupportsFork()) return { refused: "cli-too-old" };
+@@ -18271,6 +18323,19 @@
  
  The forwarded opencode catalog may mention execute, but this session does not expose an execute proxy. Do not invent an execute tool or claim a catalog call ran. For MCP servers available directly in Claude Code, discover their actual MCP tools with ToolSearch instead. If no matching tool exists, report that limitation; a shell/CLI call is not a test of MCP.`;
  }
@@ -116,7 +235,48 @@
  var CLAUDE_CLI_CONTEXT_NOTE = `## Runtime environment: Claude Code CLI
  
  You are running via the Claude Code CLI (not a direct API call). This affects context management:
-@@ -18615,6 +18613,29 @@
+@@ -18357,9 +18422,16 @@
+ ${options.compressionSummary.trim()}`
+     );
+   }
+-  parts.push(
+-    options.compressEnabled ? CLAUDE_CLI_COMPRESS_NOTE : options.opencodeCompressEnabled ? CLAUDE_CLI_OPENCODE_COMPRESS_NOTE : CLAUDE_CLI_CONTEXT_NOTE
+-  );
++  // PATCH(local): skip the DCP/compress/distill disclaimer when neither
++  // compress mode is enabled nor OpenCode's system prompt mentions those
++  // tools — otherwise Claude sees baffling warnings about tools that do not
++  // exist in this environment.
++  const hasDcpPrompt = extraSystemContent.some((s) => /\b(compress|distill|DCP)\b/.test(s));
++  if (options.compressEnabled || options.opencodeCompressEnabled || hasDcpPrompt) {
++    parts.push(
++      options.compressEnabled ? CLAUDE_CLI_COMPRESS_NOTE : options.opencodeCompressEnabled ? CLAUDE_CLI_OPENCODE_COMPRESS_NOTE : CLAUDE_CLI_CONTEXT_NOTE
++    );
++  }
+   for (const s of extraSystemContent) {
+     if (s.trim()) parts.push(s.trim());
+   }
+@@ -18367,8 +18439,18 @@
+   const globalAgents = readPromptFileIfPresent(join24(configRoot, "opencode", "AGENTS.md"));
+   const workspaceAgents = nearestWorkspaceAgentsPrompt(cwd);
+   const forwarded = extraSystemContent.join("\n\n");
+-  const pushGlobal = !!globalAgents && !forwarded.includes(globalAgents);
+-  const pushWorkspace = !!workspaceAgents && workspaceAgents !== globalAgents && !forwarded.includes(workspaceAgents);
++  // PATCH(local): OpenCode forwards AGENTS.md under `Instructions from: <path>`
++  // (frozen at session start for prompt caching) and delivers later edits via
++  // `<system-update>` diffs in user turns. Comparing the live file on disk with
++  // `!forwarded.includes(globalAgents)` triggers after any mid-session edit and
++  // appends a second, newer copy alongside OpenCode's frozen copy (plus
++  // AGENTS_MAINTENANCE_HINT), leaving Claude with two conflicting versions.
++  // When OpenCode already forwarded instruction files, trust OpenCode as the
++  // single source of truth; keep the disk fallback only when none were
++  // forwarded (interactive TUI or stripped system prompt).
++  const hasForwardedInstructions = /^Instructions from: /m.test(forwarded);
++  const pushGlobal = !!globalAgents && !hasForwardedInstructions && !forwarded.includes(globalAgents);
++  const pushWorkspace = !!workspaceAgents && workspaceAgents !== globalAgents && !hasForwardedInstructions && !forwarded.includes(workspaceAgents);
+   if (pushGlobal) parts.push(globalAgents);
+   if (pushWorkspace) parts.push(workspaceAgents);
+   if (pushGlobal || pushWorkspace) parts.push(AGENTS_MAINTENANCE_HINT);
+@@ -18615,6 +18697,29 @@
            text: JSON.stringify(output.value)
          };
        }
@@ -146,7 +306,7 @@
        if (output.type === "content" && Array.isArray(output.value)) {
          const text = output.value.filter((v) => v?.type === "text" && typeof v.text === "string").map((v) => v.text).join("\n");
          return {
-@@ -19600,7 +19621,10 @@
+@@ -19600,7 +19705,10 @@
  function resolveStartWatchdogMs() {
    const env = process.env.CLAUDE_CODE_START_WATCHDOG_MS;
    const parsed = env ? Number.parseInt(env, 10) : NaN;
@@ -158,7 +318,7 @@
  }
  function unassigned() {
    return void 0;
-@@ -23936,7 +23960,8 @@
+@@ -23936,7 +24044,8 @@
                        wiring.backgroundReports
                      )
                    ] : [],
@@ -168,7 +328,7 @@
                  ],
                  {
                    compressEnabled: wiring.pluginCompressEnabled,
-@@ -24075,6 +24100,7 @@
+@@ -24075,6 +24184,7 @@
                    ...taskProxyEnabled ? [subagentDispatchHint(everySubagentInBackground)] : [],
                    ...backgroundSubagentsSupported ? [backgroundSubagentHint(hostDialect, everySubagentInBackground, backgroundReports)] : [],
                    ...questionProxyActive ? [QUESTION_PROXY_HINT] : [],

@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Наложить локальные правки на бандл плагина opencode-claude-code-plugin.
 
-Шесть правок, каждая с проверкой якоря: если апстрим изменил соответствующий
-код, скрипт падает с внятной ошибкой, а не тихо оставляет бандл без правки.
-Повторный запуск безопасен — уже наложенные правки распознаются по маркеру.
+Девять правок в бандле + точка входа для opencode 2, каждая с проверкой якоря:
+если апстрим изменил соответствующий код, скрипт падает с внятной ошибкой, а
+не тихо оставляет бандл без правки. Повторный запуск безопасен — уже
+наложенные правки распознаются по маркеру.
 
 Использование:  apply.py <путь к package/dist/index.js>
-Проверено на версиях плагина 0.18.3 и 0.52.0.
+Проверено на версиях плагина 0.18.3, 0.52.0, 0.61.0 и 0.81.0.
 """
 import os
+import re
 import sys
 
 MARK = 'PATCH(local)'
@@ -316,6 +318,187 @@ def patch_local_entrypoint(pkg_root):
     return None
 
 
+# ------------------------------------------ 08 единый источник AGENTS.md -----
+
+def patch_single_agents_source(s):
+    """Не подклеивать AGENTS.md с диска, когда OpenCode уже передал его в system prompt.
+
+    OpenCode 2 фиксирует `Instructions from: <path>` при старте сессии (ради
+    prompt cache) и шлёт правки диффами `<system-update>` в сообщениях
+    пользователя. Штатная проверка `!forwarded.includes(globalAgents)` сравнивает
+    свежий файл с диска со старым снимком: после любой правки `AGENTS.md` на
+    перезапуске Claude в системный промпт попадали обе версии сразу (старая от
+    OpenCode и новая с диска + `AGENTS_MAINTENANCE_HINT`).
+    """
+    old_compose = """  const forwarded = extraSystemContent.join("\\n\\n");
+  const pushGlobal = !!globalAgents && !forwarded.includes(globalAgents);
+  const pushWorkspace = !!workspaceAgents && workspaceAgents !== globalAgents && !forwarded.includes(workspaceAgents);"""
+    new_compose = """  const forwarded = extraSystemContent.join("\\n\\n");
+  // PATCH(local): OpenCode forwards AGENTS.md under `Instructions from: <path>`
+  // (frozen at session start for prompt caching) and delivers later edits via
+  // `<system-update>` diffs in user turns. Comparing the live file on disk with
+  // `!forwarded.includes(globalAgents)` triggers after any mid-session edit and
+  // appends a second, newer copy alongside OpenCode's frozen copy (plus
+  // AGENTS_MAINTENANCE_HINT), leaving Claude with two conflicting versions.
+  // When OpenCode already forwarded instruction files, trust OpenCode as the
+  // single source of truth; keep the disk fallback only when none were
+  // forwarded (interactive TUI or stripped system prompt).
+  const hasForwardedInstructions = /^Instructions from: /m.test(forwarded);
+  const pushGlobal = !!globalAgents && !hasForwardedInstructions && !forwarded.includes(globalAgents);
+  const pushWorkspace = !!workspaceAgents && workspaceAgents !== globalAgents && !hasForwardedInstructions && !forwarded.includes(workspaceAgents);"""
+    s = edit(s, old_compose, new_compose, '08 дедупликация AGENTS.md в composeAppendedSystemPrompt')
+
+    old_excludes = """    const covered = visible.every((shown) => shown.includes(text)) && !hasLiveImport(content, fileDirs, io);
+    judged.set(candidate.path, covered ? { candidate, digest: digestOf(content) } : null);"""
+    new_excludes = """    // PATCH(local): also treat a memory file as covered when OpenCode already
+    // forwarded `Instructions from: <path>` in the system prompt, so a
+    // mid-session edit does not drop the file from claudeMdExcludes and let
+    // Claude Code CLI load a second, newer copy from disk alongside OpenCode's
+    // frozen copy + `<system-update>` diffs.
+    const forwardedHeaders = [.../* @__PURE__ */ new Set([candidate.path, ...real ? [real] : []])].map((p) => `Instructions from: ${p}`);
+    const covered = visible.every((shown) => shown.includes(text) || forwardedHeaders.some((h) => `\\n${shown}\\n`.includes(`\\n${h}\\n`))) && !hasLiveImport(content, fileDirs, io);
+    judged.set(candidate.path, covered ? { candidate, digest: digestOf(content) } : null);"""
+    s = edit(s, old_excludes, new_excludes, '08 покрытие изменённых файлов в planNativeMemoryExcludes')
+    return s
+
+
+def edit_re(src, pattern, repl, what, *, count=1):
+    matches = list(re.finditer(pattern, src))
+    if len(matches) != count:
+        raise PatchError(
+            f'{what}: ожидалось вхождений шаблона — {count}, найдено {len(matches)}. '
+            f'Апстрим изменил этот код, правку нужно вывести заново.'
+        )
+    return re.sub(pattern, lambda _m: repl, src, count=count)
+
+
+# ----------------------------------------- 09 resume через удалённый VM/SSH ---
+
+REMOTE_TRANSCRIPT_HELPER = '''// PATCH(local): when `claude` is a remote SSH wrapper (e.g. a devbox VM shim),
+// session transcripts live on the remote host under ~/.claude/projects/, not
+// on the local filesystem. A local existsSync() always returns false after a
+// restart and drops --resume into a truncated text replay. Check local first;
+// only if missing locally and cliPath resolves to an SSH wrapper script (or
+// CLAUDE_CODE_SSH_HOST is set), probe the remote host for <sessionId>.jsonl.
+var __remoteSshHostCache = /* @__PURE__ */ new Map();
+function resolveRemoteSshHost(cliPath) {
+  const explicit = process.env.CLAUDE_CODE_SSH_HOST?.trim();
+  if (explicit) return explicit;
+  const key = String(cliPath || "claude");
+  if (__remoteSshHostCache.has(key)) return __remoteSshHostCache.get(key);
+  let host = null;
+  try {
+    const fsMod = process.getBuiltinModule?.("fs");
+    const pathMod = process.getBuiltinModule?.("path");
+    if (fsMod && pathMod) {
+      let resolved = key;
+      if (!pathMod.isAbsolute(resolved)) {
+        for (const dir of (process.env.PATH || "").split(pathMod.delimiter)) {
+          if (!dir) continue;
+          const cand = pathMod.join(dir, resolved);
+          if (fsMod.existsSync(cand)) { resolved = cand; break; }
+        }
+      }
+      const st = fsMod.statSync(resolved);
+      if (st.isFile() && st.size > 0 && st.size < 65536) {
+        const text = fsMod.readFileSync(resolved, "utf8");
+        if (text.startsWith("#!")) {
+          const body = text.split("\\n").filter((l) => !/^\\s*#/.test(l)).join("\\n");
+          const m = body.match(/\\bssh\\s+(?:-[a-zA-Z]\\s+[^\\s]+\\s+|-[^\\s]+\\s+)*([a-zA-Z0-9][a-zA-Z0-9._@-]*)\\s+["']/);
+          if (m) host = m[1];
+        }
+      }
+    }
+  } catch {
+  }
+  __remoteSshHostCache.set(key, host);
+  return host;
+}
+function transcriptExistsAt(filePath, cliPath) {
+  const fsMod = process.getBuiltinModule?.("fs");
+  if (fsMod?.existsSync(filePath)) return true;
+  const sshHost = resolveRemoteSshHost(cliPath);
+  if (!sshHost) return false;
+  try {
+    const pathMod = process.getBuiltinModule?.("path");
+    const cpMod = process.getBuiltinModule?.("child_process");
+    if (!pathMod || !cpMod) return false;
+    const base = pathMod.basename(filePath);
+    if (!/^[A-Za-z0-9._-]+\\.jsonl$/.test(base)) return false;
+    const r = cpMod.spawnSync(
+      "ssh",
+      ["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=2", sshHost, `find "$HOME/.claude/projects" -maxdepth 2 -name '${base}' -print -quit | grep -q .`],
+      { stdio: "ignore", timeout: 3500 }
+    );
+    return r.status === 0;
+  } catch {
+    return false;
+  }
+}
+'''
+
+
+def patch_remote_resume_transcript(s):
+    """Проверять наличие .jsonl-транскрипта в VM при запуске Claude через SSH-шим."""
+    s = edit(
+        s,
+        'function findResumePoint(opts) {',
+        REMOTE_TRANSCRIPT_HELPER + 'function findResumePoint(opts) {',
+        '09 helper transcriptExistsAt',
+    )
+    s = edit_re(
+        s,
+        r'if \(!existsSync\d*\(opts\.transcriptPath\(record\.claudeSessionId\)\)\)',
+        'if (!transcriptExistsAt(opts.transcriptPath(record.claudeSessionId), opts.cliPath))',
+        '09 findResumePoint remote check',
+    )
+    s = edit_re(
+        s,
+        r'if \(!existsSync\d*\(opts\.transcriptPath\(record\.claudeSessionId, record\.configDir\)\)\)',
+        'if (!transcriptExistsAt(opts.transcriptPath(record.claudeSessionId, record.configDir), opts.cliPath))',
+        '09 findForkResumePoint remote check',
+    )
+    s = edit_re(
+        s,
+        r'if \(!existsSync\d*\(opts\.transcriptPath\(record\.claudeSessionId, record\.configDir, siblingCwd\)\)\)',
+        'if (!((crossAccount || siblingCwd) ? process.getBuiltinModule?.("fs")?.existsSync(opts.transcriptPath(record.claudeSessionId, record.configDir, siblingCwd)) : transcriptExistsAt(opts.transcriptPath(record.claudeSessionId, record.configDir, siblingCwd), opts.cliPath)))',
+        '09 findSiblingResumePoint remote check',
+    )
+    s = edit_re(
+        s,
+        r'if \(!existsSync\d*\(join\d*\(opts\.transcriptDir, `\$\{claudeSessionId\}\.jsonl`\)\)\)',
+        'if (!transcriptExistsAt(`${opts.transcriptDir}/${claudeSessionId}.jsonl`, opts.cliPath))',
+        '09 planCompactionFork remote check',
+    )
+    return s
+
+
+# ------------------------------------ 10 убрать шум про compress/distill/DCP ---
+
+def patch_skip_unused_dcp_note(s):
+    """Не вставлять заметку про compress/distill/DCP, если в среде их нет."""
+    old = """  parts.push(
+    options.compressEnabled ? CLAUDE_CLI_COMPRESS_NOTE : options.opencodeCompressEnabled ? CLAUDE_CLI_OPENCODE_COMPRESS_NOTE : CLAUDE_CLI_CONTEXT_NOTE
+  );
+  for (const s of extraSystemContent) {
+    if (s.trim()) parts.push(s.trim());
+  }"""
+    new = """  // PATCH(local): skip the DCP/compress/distill disclaimer when neither
+  // compress mode is enabled nor OpenCode's system prompt mentions those
+  // tools — otherwise Claude sees baffling warnings about tools that do not
+  // exist in this environment.
+  const hasDcpPrompt = extraSystemContent.some((s) => /\\b(compress|distill|DCP)\\b/.test(s));
+  if (options.compressEnabled || options.opencodeCompressEnabled || hasDcpPrompt) {
+    parts.push(
+      options.compressEnabled ? CLAUDE_CLI_COMPRESS_NOTE : options.opencodeCompressEnabled ? CLAUDE_CLI_OPENCODE_COMPRESS_NOTE : CLAUDE_CLI_CONTEXT_NOTE
+    );
+  }
+  for (const s of extraSystemContent) {
+    if (s.trim()) parts.push(s.trim());
+  }"""
+    return edit(s, old, new, '10 скрытие заметки compress/distill/DCP без DCP')
+
+
 PATCHES = [
     ('01 шаблоны в proxyOpencodeTools', patch_globs),
     ('02 таймаут start watchdog', patch_watchdog),
@@ -323,6 +506,9 @@ PATCHES = [
     ('04 ошибки прокси-инструментов', patch_proxy_errors),
     ('05 лимит переигрываемой истории', patch_history_cap),
     ('06 снятие линии Opus 4.x', patch_retire_models),
+    ('08 единый источник AGENTS.md', patch_single_agents_source),
+    ('09 resume через удалённый VM/SSH', patch_remote_resume_transcript),
+    ('10 заметка compress/distill/DCP только при наличии DCP', patch_skip_unused_dcp_note),
 ]
 
 
